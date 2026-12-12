@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Edupizzol/agent-stack-48/contracts/receipt.schema.json",
+  "title": "SpendProof Receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "kind", "source", "method", "endpoint", "params", "request_url", "public_url", "retrieved_at", "response_sha256", "excerpt", "values"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^rcpt_[0-9a-f]{8}$" },
+    "kind": { "enum": ["source", "derived"] },
+    "source": { "enum": ["usaspending", "portal_transparencia", "bcb_ptax", "sandcovery", "spendproof"] },
+    "method": { "enum": ["GET", "POST", "COMPUTE"] },
+    "endpoint": { "type": "string", "minLength": 1 },
+    "params": { "type": "object" },
+    "request_url": { "type": ["string", "null"] },
+    "public_url": { "type": ["string", "null"] },
+    "retrieved_at": { "type": "string", "format": "date-time" },
+    "response_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "excerpt": {},
+    "values": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/value" } },
+    "derived": { "$ref": "#/$defs/derived" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "derived" } } },
+      "then": {
+        "required": ["derived"],
+        "properties": { "method": { "const": "COMPUTE" }, "source": { "enum": ["sandcovery", "spendproof"] } }
+      },
+      "else": {
+        "not": { "required": ["derived"] },
+        "properties": { "method": { "enum": ["GET", "POST"] }, "source": { "enum": ["usaspending", "portal_transparencia", "bcb_ptax"] } }
+      }
+    }
+  ],
+  "$defs": {
+    "value": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label", "amount", "unit", "period"],
+      "properties": {
+        "label": { "type": "string", "minLength": 1 },
+        "amount": { "type": "number" },
+        "unit": { "enum": ["USD", "BRL", "percent", "BRL_per_USD"] },
+        "period": { "type": "string", "minLength": 1 }
+      }
+    },
+    "derived": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inputs", "code", "stdout_sha256"],
+      "properties": {
+        "inputs": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^rcpt_[0-9a-f]{8}$" } },
+        "code": { "type": "string", "minLength": 1 },
+        "stdout_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    }
+  }
+}
