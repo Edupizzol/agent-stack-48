@@ -165,3 +165,16 @@ def test_verify_answer_with_module(monkeypatch, tmp_store):
     # The unknown id is ignored; the known one is passed as a dict.
     assert [r["id"] for r in calls["receipts"]] == ["rcpt_7f3a9c21"]
     assert isinstance(calls["receipts"][0], dict)
+
+
+def test_wellknown_verify_serves_token(client, monkeypatch):
+    monkeypatch.setenv("WELLKNOWN_VERIFY_TOKEN", "abc123")
+    resp = client.get("/.well-known/wellknown-verify.txt")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/plain")
+    assert resp.text == "wellknown-verify=abc123\n"
+
+
+def test_wellknown_verify_404_without_token(client, monkeypatch):
+    monkeypatch.delenv("WELLKNOWN_VERIFY_TOKEN", raising=False)
+    assert client.get("/.well-known/wellknown-verify.txt").status_code == 404
