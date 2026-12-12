@@ -33,3 +33,4 @@ packages = ["server", "agent"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["integration: testes que chamam serviços externos reais (pulados sem chave)"]
