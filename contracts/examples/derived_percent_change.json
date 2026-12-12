@@ -1,0 +1,21 @@
+{
+  "id": "rcpt_2c8e5f10",
+  "kind": "derived",
+  "source": "sandcovery",
+  "method": "COMPUTE",
+  "endpoint": "compute",
+  "params": { "receipt_ids": ["rcpt_1a2b3c4d", "rcpt_7f3a9c21"] },
+  "request_url": null,
+  "public_url": null,
+  "retrieved_at": "2026-12-12T20:16:40Z",
+  "response_sha256": "1d4f7a2c5e8b3d6f9a0c2e4b7d1f3a5c8e0b2d4f6a9c1e3b5d7f0a2c4e6b8d1f",
+  "excerpt": { "values": [{ "label": "NASA obligations change FY2024 to FY2025", "amount": 3.2, "unit": "percent", "period": "FY2024-FY2025" }] },
+  "values": [
+    { "label": "NASA obligations change FY2024 to FY2025", "amount": 3.2, "unit": "percent", "period": "FY2024-FY2025" }
+  ],
+  "derived": {
+    "inputs": ["rcpt_1a2b3c4d", "rcpt_7f3a9c21"],
+    "code": "a = inputs['rcpt_1a2b3c4d'][0]['amount']\nb = inputs['rcpt_7f3a9c21'][0]['amount']\nresult = {'label': 'NASA obligations change FY2024 to FY2025', 'amount': round((b - a) / a * 100, 1), 'unit': 'percent', 'period': 'FY2024-FY2025'}",
+    "stdout_sha256": "5e8b3d6f9a0c2e4b7d1f3a5c8e0b2d4f6a9c1e3b5d7f0a2c4e6b8d1f1d4f7a2c"
+  }
+}
