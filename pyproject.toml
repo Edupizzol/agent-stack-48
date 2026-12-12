@@ -18,6 +18,7 @@ dependencies = [
 [project.scripts]
 spendproof-server = "server.main:main"
 spendproof-agent = "agent.cli:main"
+spendproof-api = "agent.api:main"
 
 [dependency-groups]
 dev = [
