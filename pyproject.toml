@@ -5,7 +5,7 @@ description = "Public-spending data for AI agents, where every number comes with
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "mcp>=1.9",
+    "mcp>=1.9,<2",
     "httpx>=0.27",
     "pydantic>=2.7",
     "fastapi>=0.115",
