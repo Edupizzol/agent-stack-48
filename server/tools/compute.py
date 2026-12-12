@@ -84,8 +84,22 @@ class ReceiptStore(Protocol):
 # script ``inputs``, captures the script's stdout and prints one JSON envelope with the
 # ``result`` the script assigned. User code never sees the host or its environment.
 RUNNER_SOURCE = """\
-import io, json, runpy, sys
+import io, json, runpy, socket, sys
 from contextlib import redirect_stdout
+
+# Defesa extra: o EC2 grátis não bloqueia rede, então o código do usuário perde o
+# acesso a sockets do Python. É contornável (ctypes/_socket), mas o sandbox não tem
+# segredos e os inputs são dados públicos.
+def _no_network(*args, **kwargs):
+    raise OSError("network access is disabled in SpendProof compute")
+
+class _BlockedSocket(socket.socket):
+    def __init__(self, *args, **kwargs):
+        _no_network()
+
+socket.socket = _BlockedSocket
+socket.create_connection = _no_network
+socket.getaddrinfo = _no_network
 
 with open("inputs.json", encoding="utf-8") as f:
     inputs = json.load(f)
@@ -175,7 +189,8 @@ async def compute(
     - Code is never executed locally; only through ``sandbox`` (the trusted wrapper
       ``RUNNER_SOURCE`` also runs inside the sandbox).
     - Host environment variables are never forwarded to the sandbox.
-    - Outbound network access is disabled (``deny_network=True``).
+    - Network policy comes from the sandbox client (``SANDCOVERY_DENY_NETWORK``); the
+      runner also blocks Python sockets as defense in depth.
     - Code size is bounded by ``max_code_bytes`` (default 8 KB), output by
       ``max_stdout_bytes`` (default 64 KB), and execution by ``timeout_seconds``
       (default 10 s).
@@ -223,7 +238,7 @@ async def compute(
     inputs_bytes = json.dumps(inputs_payload, ensure_ascii=False).encode("utf-8")
     ttl_seconds = max(60, int(timeout_seconds) + 60)
 
-    sandbox_id = await sandbox.create(ttl_seconds=ttl_seconds, deny_network=True)
+    sandbox_id = await sandbox.create(ttl_seconds=ttl_seconds)
     try:
         await sandbox.write_file(
             sandbox_id,
