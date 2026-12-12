@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SpendProof — Verified Public-Spending Agent</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="page">
+    <header class="site-header">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">SP</div>
+        <div class="brand-text">
+          <h1>SpendProof</h1>
+          <p class="tagline">Public-spending data for AI agents, where every number comes with a receipt.</p>
+        </div>
+      </div>
+      <div id="mode-indicator" class="mode-indicator" hidden></div>
+    </header>
+
+    <main class="main-content">
+      <!-- 1. Question Input -->
+      <section class="card question-card" aria-labelledby="question-heading">
+        <h2 id="question-heading" class="section-title">Ask a public-spending question</h2>
+        <form id="ask-form" class="ask-form">
+          <label for="question-input" class="sr-only">Public-spending question</label>
+          <textarea
+            id="question-input"
+            name="question"
+            rows="2"
+            placeholder="e.g., How much did NASA obligate in FY2025?"
+            required
+          ></textarea>
+          <div class="ask-actions">
+            <div class="examples" aria-label="Example questions">
+              <span class="examples-label">Examples:</span>
+              <button type="button" class="example-chip" data-question="How much did NASA obligate in FY2025?">
+                How much did NASA obligate in FY2025?
+              </button>
+              <button type="button" class="example-chip" data-question="Quanto o Ministério da Saúde pagou em 2025?">
+                Quanto o Ministério da Saúde pagou em 2025?
+              </button>
+            </div>
+            <button type="submit" id="ask-btn" class="btn btn-primary">
+              Generate plan
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Global Error Banner -->
+      <section id="error-banner" class="error-banner" role="alert" hidden>
+        <div class="error-header">
+          <strong id="error-title">Error</strong>
+          <button type="button" id="error-dismiss" class="btn-icon" aria-label="Dismiss error">&times;</button>
+        </div>
+        <p id="error-message"></p>
+      </section>
+
+      <!-- 2. Plan Card -->
+      <section id="plan-section" class="card plan-card" aria-labelledby="plan-heading" hidden>
+        <div class="section-header">
+          <div>
+            <h2 id="plan-heading" class="section-title">Proposed execution plan</h2>
+            <p class="section-subtitle">
+              Review the assumptions and tool calls before any external data is fetched.
+            </p>
+          </div>
+          <div class="plan-meta">
+            <span id="plan-run-id" class="mono-pill"></span>
+            <span id="plan-status" class="status-pill status-pending">Awaiting approval</span>
+          </div>
+        </div>
+
+        <div id="assumptions-box" class="assumptions-box" hidden>
+          <h3 class="assumptions-title">Assumptions &amp; definitions</h3>
+          <ul id="assumptions-list" class="assumptions-list"></ul>
+        </div>
+
+        <div class="steps-wrapper">
+          <h3 class="subsection-title">Planned tool calls</h3>
+          <ol id="plan-steps" class="plan-steps"></ol>
+        </div>
+
+        <div id="plan-actions" class="plan-actions">
+          <button type="button" id="approve-btn" class="btn btn-primary">
+            Approve
+          </button>
+          <button type="button" id="approve-edited-btn" class="btn btn-secondary">
+            Approve with edits
+          </button>
+          <button type="button" id="reject-btn" class="btn btn-danger">
+            Reject
+          </button>
+        </div>
+      </section>
+
+      <!-- 3. Execution Timeline (SSE) -->
+      <section id="timeline-section" class="card timeline-card" aria-labelledby="timeline-heading" hidden>
+        <div class="section-header">
+          <h2 id="timeline-heading" class="section-title">Execution log</h2>
+          <span id="stream-status" class="status-pill status-running">Running</span>
+        </div>
+        <ol id="timeline-list" class="timeline-list" aria-live="polite"></ol>
+      </section>
+
+      <!-- 4. Answer & Verification -->
+      <section id="answer-section" class="card answer-card" aria-labelledby="answer-heading" hidden>
+        <div class="section-header">
+          <h2 id="answer-heading" class="section-title">Verified answer</h2>
+          <div id="verification-summary" class="verification-summary" hidden></div>
+        </div>
+
+        <div id="answer-body" class="answer-body"></div>
+
+        <div id="verification-details" class="verification-details" hidden>
+          <h3 class="subsection-title">Claim verification breakdown</h3>
+          <ul id="verification-list" class="verification-list"></ul>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <span>SpendProof Fallback UI</span>
+      <span class="footer-sep" aria-hidden="true">&middot;</span>
+      <span>Every number links to its cryptographic receipt</span>
+    </footer>
+  </div>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
