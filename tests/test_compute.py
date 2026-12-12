@@ -83,7 +83,7 @@ class FakeSandboxClient:
         self,
         *,
         ttl_seconds: int = 120,
-        deny_network: bool = True,
+        deny_network: bool | None = None,
     ) -> str:
         self._counter += 1
         sandbox_id = f"sbx_fake_{self._counter}"
@@ -226,9 +226,9 @@ def test_compute_simple_sum_creates_derived_receipt_valid_against_schema() -> No
     canonical = json.dumps(output["result"], sort_keys=True, separators=(",", ":"))
     assert saved["response_sha256"] == hashlib.sha256(canonical.encode()).hexdigest()
 
-    # Sandbox created with network disabled and destroyed after execution
+    # A política de rede é do cliente (SANDCOVERY_DENY_NETWORK); o compute não força.
     assert len(sandbox.created) == 1
-    assert sandbox.created[0]["deny_network"] is True
+    assert sandbox.created[0]["deny_network"] is None
     assert sandbox.destroyed == [sandbox.created[0]["id"]]
 
 
@@ -493,7 +493,8 @@ def test_compute_keeps_an_optional_valid_metric_when_the_code_states_it() -> Non
 
 def test_compute_runner_source_never_touches_host_secrets_or_network() -> None:
     """The wrapper that goes into the sandbox only reads its own files."""
-    for needle in ("environ", "socket", "urllib", "requests", "subprocess"):
+    # "socket" aparece no runner só para BLOQUEAR a rede (ver test_runner_bloqueia_socket).
+    for needle in ("environ", "urllib", "requests", "subprocess", "connect("):
         assert needle not in RUNNER_SOURCE
 
 
@@ -503,6 +504,7 @@ def test_sandcovery_http_client_protocol_and_security_headers(
 ) -> None:
     """Verify SandcoveryClient sends deny_all egress, no env vars, timeout, and destroys."""
     monkeypatch.setenv("SANDCOVERY_API_KEY", "ak_test_key")
+    monkeypatch.setenv("SANDCOVERY_DENY_NETWORK", "1")
     monkeypatch.setenv("GEMINI_API_KEY", "gemini_secret_should_never_be_sent")
 
     seen: list[tuple[str, str, dict[str, Any] | None]] = []
@@ -651,3 +653,29 @@ def test_compute_sandcovery_integration_simple_sum() -> None:
     assert saved["derived"]["stdout_sha256"] == hashlib.sha256(
         output["result"]["stdout"].encode("utf-8")
     ).hexdigest()
+
+
+def test_runner_bloqueia_socket() -> None:
+    """O runner tira o acesso a sockets do Python antes de rodar o código do usuário."""
+    import os, subprocess, sys, tempfile
+    from server.tools.compute import RUNNER_SOURCE
+
+    with tempfile.TemporaryDirectory() as d:
+        open(os.path.join(d, "runner.py"), "w").write(RUNNER_SOURCE)
+        open(os.path.join(d, "inputs.json"), "w").write("{}")
+        open(os.path.join(d, "script.py"), "w").write(
+            "import socket\n"
+            "try:\n    socket.create_connection(('example.com', 80))\n    result = 'aberto'\n"
+            "except OSError:\n    result = 'bloqueado'\n"
+        )
+        out = subprocess.run([sys.executable, "runner.py"], cwd=d, capture_output=True, text=True, env={}, timeout=20)
+    assert '"bloqueado"' in out.stdout, out.stderr
+
+
+def test_cliente_rede_aberta_por_padrao(monkeypatch) -> None:
+    from server.tools.sandcovery_client import SandcoveryClient
+
+    monkeypatch.delenv("SANDCOVERY_DENY_NETWORK", raising=False)
+    assert SandcoveryClient(api_key="x").deny_network is False
+    monkeypatch.setenv("SANDCOVERY_DENY_NETWORK", "1")
+    assert SandcoveryClient(api_key="x").deny_network is True

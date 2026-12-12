@@ -7,10 +7,13 @@ in unit tests.
 Security properties enforced by this client:
 - Host environment variables are never forwarded to the sandbox (neither at creation
   nor at command execution).
-- Outbound network access is disabled by default via ``egress: {"mode": "deny_all"}``.
-  Per Sandcovery's API contract, if no candidate provider can enforce ``deny_all``,
-  sandbox creation fails closed with HTTP 422 ``unsupported`` instead of silently
-  ignoring the policy.
+- Network policy is explicit, set by ``SANDCOVERY_DENY_NETWORK`` (default ``0``).
+  With ``1`` the client sends ``egress: {"mode": "deny_all"}`` and, if no provider can
+  enforce it, creation fails closed with HTTP 422 ``unsupported``. The default is ``0``
+  because the free Amazon EC2 pool Sandcovery pays for only supports ``allow_all``
+  (tested 2026-12-12: ``deny_all`` -> 422 with ``options: []``). The compute tool
+  compensates: no secrets or host env reach the sandbox, inputs are public data, the
+  runner blocks Python sockets, and TTL/timeout are short.
 - Every sandbox is created with a bounded ``ttl_seconds`` as server-side teardown
   backstop in addition to explicit ``destroy()`` calls.
 - Missing ``SANDCOVERY_API_KEY`` always fails with ``SandboxConfigError``; there is
@@ -19,6 +22,7 @@ Security properties enforced by this client:
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from dataclasses import dataclass
@@ -114,12 +118,14 @@ class SandcoveryClient:
         api_key: str | None = None,
         base_url: str = DEFAULT_BASE_URL,
         slug: str = DEFAULT_SLUG,
-        deny_network: bool = True,
+        deny_network: bool | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.slug = slug
+        if deny_network is None:
+            deny_network = os.environ.get("SANDCOVERY_DENY_NETWORK", "0").strip() == "1"
         self.deny_network = deny_network
         self._external_client = http_client
 
@@ -176,6 +182,7 @@ class SandcoveryClient:
             return
         error_code: str | None = None
         detail = response.text.strip()
+        body: Any = None
         try:
             body = response.json()
             if isinstance(body, dict):
@@ -188,8 +195,10 @@ class SandcoveryClient:
         except ValueError:
             pass
         code_part = f" ({error_code})" if error_code else ""
+        # Resposta completa (inclui "options" com os slugs que funcionam num 422 unsupported).
+        full = json.dumps(body, ensure_ascii=False) if isinstance(body, dict) else detail
         raise SandboxAPIError(
-            f"Sandcovery {action} failed with HTTP {response.status_code}{code_part}: {detail[:300]}",
+            f"Sandcovery {action} failed with HTTP {response.status_code}{code_part}: {detail[:300]} | response: {full[:4000]}",
             status_code=response.status_code,
             error_code=error_code,
         )
@@ -203,7 +212,7 @@ class SandcoveryClient:
         """Create an ephemeral sandbox and return its ``sbx_...`` ID.
 
         Never forwards host environment variables. Sets ``egress: {"mode": "deny_all"}``
-        when ``deny_network`` is enabled (default).
+        only when network blocking is enabled (``SANDCOVERY_DENY_NETWORK=1``).
         """
         ttl = max(MIN_TTL_SECONDS, int(ttl_seconds))
         effective_deny = self.deny_network if deny_network is None else deny_network
