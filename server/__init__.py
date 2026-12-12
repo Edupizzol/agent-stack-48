@@ -1,0 +1,1 @@
+"""SpendProof MCP server."""
