@@ -99,8 +99,9 @@ Hosted on BoxLite Cloud (one box running both processes, public HTTPS):
 | MCP endpoint (Streamable HTTP) | https://8000-d-4e697357326d33447274704d.proxy.boxlite.ai/mcp |
 | Health + tool list | https://8000-d-4e697357326d33447274704d.proxy.boxlite.ai/health |
 | Receipt pages | `https://8000-d-4e697357326d33447274704d.proxy.boxlite.ai/r/{receipt_id}` |
+| Wellknown listing (verified owner, liveness) | https://wellknown.network/agents/spendproof |
 
-No API key is needed to connect to the MCP server.
+No API key is needed to connect to the MCP server. Agents can discover it through the [Wellknown](https://wellknown.network) index: `GET https://wellknown.network/api/v1/search?q=spendproof&protocol=mcp`, or the `search_agents` tool of `https://wellknown.network/mcp`.
 
 **MCP Inspector**
 

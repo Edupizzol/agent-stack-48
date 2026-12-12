@@ -14,7 +14,7 @@ import os
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 
 from server.receipts.store import ReceiptNotFound, get_store
 from server.web.receipt_page import render_not_found, render_receipt
@@ -75,6 +75,15 @@ def build_server(
         except ReceiptNotFound:
             return HTMLResponse(render_not_found(receipt_id), status_code=404)
         return HTMLResponse(render_receipt(receipt))
+
+    @mcp.custom_route("/.well-known/wellknown-verify.txt", methods=["GET"])
+    async def wellknown_verify(request: Request) -> Response:
+        # Ownership proof for the Wellknown index (wellknown.network/docs/claim).
+        # The token is public by design; unset means there is no claim to prove.
+        token = os.environ.get("WELLKNOWN_VERIFY_TOKEN", "").strip()
+        if not token:
+            return PlainTextResponse("not found\n", status_code=404)
+        return PlainTextResponse(f"wellknown-verify={token}\n")
 
     return mcp
 
