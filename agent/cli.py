@@ -175,6 +175,10 @@ async def _amain(args: argparse.Namespace) -> int:
         print(f"Erro: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:  # conexão com o MCP, API do Gemini...
+        # O cliente MCP roda num TaskGroup do anyio, que embrulha a causa real
+        # num ExceptionGroup; desembrulha para mostrar o erro de verdade.
+        while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
+            exc = exc.exceptions[0]
         print(f"Erro: {type(exc).__name__}: {exc} (MCP em {url})", file=sys.stderr)
         return 1
 

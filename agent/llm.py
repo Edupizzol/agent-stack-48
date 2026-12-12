@@ -12,7 +12,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = "gemini-3.8-flash"
 
 
 @dataclass
@@ -122,11 +122,7 @@ class GeminiLLM:
         if json_mode:
             config.response_mime_type = "application/json"
 
-        response = await self._client.aio.models.generate_content(
-            model=self.model,
-            contents=[self._to_content(m) for m in messages],
-            config=config,
-        )
+        response = await self._generate_with_retry([self._to_content(m) for m in messages], config)
 
         content = response.candidates[0].content if response.candidates else None
         parts = (content.parts if content else None) or []
@@ -137,3 +133,21 @@ class GeminiLLM:
             if p.function_call
         ]
         return LLMResponse(text=text, function_calls=calls, raw=content)
+
+    async def _generate_with_retry(self, contents: list[Any], config: Any, *, attempts: int = 4) -> Any:
+        """Chama o Gemini com backoff exponencial em erros transitórios (429 e 5xx)."""
+        import asyncio
+
+        from google.genai import errors
+
+        for attempt in range(attempts):
+            try:
+                return await self._client.aio.models.generate_content(
+                    model=self.model, contents=contents, config=config,
+                )
+            except errors.APIError as exc:
+                transient = exc.code == 429 or (exc.code or 0) >= 500
+                if not transient or attempt == attempts - 1:
+                    raise
+                await asyncio.sleep(2 ** attempt)
+        raise RuntimeError("inalcançável")
