@@ -497,3 +497,11 @@ def test_main_sem_gemini_api_key_falha_com_mensagem(monkeypatch, capsys):
     monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
     assert cli.main(["pergunta", "--yes"]) == 1
     assert "GEMINI_API_KEY" in capsys.readouterr().err
+
+
+def test_plan_rejeita_verify_answer_como_passo():
+    import pytest
+    from agent.core import PlanError, VERIFY_TOOL, plan_from_dict
+
+    with pytest.raises(PlanError):
+        plan_from_dict({"steps": [{"tool": VERIFY_TOOL, "args": {}}]}, run_id="run_x", question="q")

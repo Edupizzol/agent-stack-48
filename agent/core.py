@@ -89,6 +89,9 @@ def plan_from_dict(data: dict[str, Any], *, run_id: str, question: str, valid_to
         args = raw.get("args") or {}
         if not isinstance(args, dict):
             raise PlanError(f"Passo {i}: 'args' deve ser um objeto.")
+        # verify_answer é chamado só pelo núcleo, no fim; nunca como passo do plano.
+        if raw["tool"] == VERIFY_TOOL:
+            raise PlanError(f"Passo {i}: '{VERIFY_TOOL}' não pode ser um passo do plano.")
         if valid_tools is not None and raw["tool"] not in valid_tools:
             raise PlanError(f"Passo {i}: tool desconhecida '{raw['tool']}'.")
         steps.append(PlanStep(tool=raw["tool"], args=args, why=str(raw.get("why", ""))))

@@ -64,8 +64,20 @@
     return `${apiBase}${path}`;
   }
 
+  // Só aceita base http(s): um receipt_base_url como "javascript:..." vindo do
+  // stream viraria código executado no clique.
+  function safeBase(baseUrl) {
+    if (!baseUrl) return "";
+    try {
+      const u = new URL(baseUrl, window.location.href);
+      return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
   function receiptUrl(receiptId, baseUrl = state.receiptBaseUrl) {
-    const cleanBase = (baseUrl || "").replace(/\/+$/, "");
+    const cleanBase = safeBase(baseUrl).replace(/\/+$/, "");
     return `${cleanBase}/r/${encodeURIComponent(receiptId)}`;
   }
 
@@ -718,7 +730,9 @@
       }
 
       if (!sawDone) {
-        setStatusPill(streamStatus, "Stream closed", "done");
+        // O stream fechou sem o evento "done": a execução não terminou.
+        setStatusPill(streamStatus, "Incomplete", "error");
+        showError("Stream ended early", "The connection closed before the agent finished. The answer and verification may be missing or incomplete.");
       }
     } finally {
       reader.releaseLock();

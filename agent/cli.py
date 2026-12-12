@@ -183,6 +183,13 @@ async def _amain(args: argparse.Namespace) -> int:
         return 1
 
 
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        raise argparse.ArgumentTypeError("precisa ser >= 1")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     from dotenv import load_dotenv
 
@@ -194,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("question", help="a pergunta")
     parser.add_argument("--yes", "-y", action="store_true", help="aprova o plano sem perguntar")
     parser.add_argument("--verbose", "-v", action="store_true", help="imprime também os eventos")
-    parser.add_argument("--max-steps", type=int, default=8, help="máximo de chamadas de tool (padrão: 8)")
+    parser.add_argument("--max-steps", type=_positive_int, default=8, help="máximo de chamadas de tool (padrão: 8)")
     return asyncio.run(_amain(parser.parse_args(argv)))
 
 
