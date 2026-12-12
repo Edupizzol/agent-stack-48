@@ -122,13 +122,18 @@ def create_app(*, cors_origins: str | None = None, web_dir: Path | None = None) 
     """Cria a aplicação FastAPI do SpendProof."""
     application = FastAPI(title="SpendProof Agent API")
 
-    application.add_middleware(
-        CORSMiddleware,
-        allow_origins=_parse_cors_origins(cors_origins),
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    raw_cors = os.environ.get("SPENDPROOF_CORS_ORIGINS", "*") if cors_origins is None else cors_origins
+    # "off": quem cuida de CORS é o proxy na frente (o BoxLite já devolve
+    # Access-Control-Allow-Origin). Se a app também mandar, a resposta sai com o
+    # cabeçalho duplicado e o navegador recusa ("Failed to fetch").
+    if raw_cors.strip().lower() != "off":
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=_parse_cors_origins(raw_cors),
+            allow_credentials=False,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
     runs: dict[str, RunRecord] = {}
     application.state.runs = runs

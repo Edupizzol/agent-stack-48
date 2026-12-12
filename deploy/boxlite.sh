@@ -54,6 +54,8 @@ make_envfile() {  # <saida> <public_base_url>
         echo "SPENDPROOF_DB_PATH=${REMOTE_DIR}/data/receipts.db"
         echo "SPENDPROOF_HTTP_CACHE=0"
         echo "PORT=8080"
+        # O proxy do BoxLite já responde CORS; a app não pode repetir o cabeçalho.
+        echo "SPENDPROOF_CORS_ORIGINS=off"
     } >>"$out"
     for key in "${SECRET_KEYS[@]}"; do
         grep -qE "^${key}=." "$out" || echo "aviso: $key ausente ou vazia no .env local" >&2

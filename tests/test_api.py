@@ -359,3 +359,15 @@ def test_cors_preflight_default_and_configured() -> None:
         },
     )
     assert disallowed.headers.get("access-control-allow-origin") is None
+
+
+def test_cors_off_nao_adiciona_cabecalho():
+    """Atrás de um proxy que já responde CORS, a app não pode duplicar o cabeçalho."""
+    from fastapi.testclient import TestClient
+
+    from agent.api import create_app
+
+    client = TestClient(create_app(cors_origins="off"))
+    r = client.get("/health", headers={"Origin": "https://exemplo.nativelyai.app"})
+    assert r.status_code == 200
+    assert "access-control-allow-origin" not in {k.lower() for k in r.headers}
