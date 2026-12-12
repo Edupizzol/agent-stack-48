@@ -4,10 +4,18 @@ Sobe em ``http://localhost:8001/mcp`` (Streamable HTTP):
 
     uv run python -m agent.dev.fake_server
 
-Tem as tools da seção 3 de ``contracts/agent-api.md`` e serve os recibos
-fictícios de ``fixtures.json``. O ``verify_answer`` daqui é simples de
-propósito: casa os números do texto com ``values[].amount`` dos recibos
-citados, exigindo a mesma métrica. Basta para a demo e para os testes.
+Implementa o contrato oficial (``contracts/tools.md`` e ``contracts/receipt.schema.json``,
+do Eduardo): respostas ``{"result", "receipt_ids"}`` e erros ``{"error": {"code", "message"}}``,
+com ``country``/``fiscal_year`` e ``period`` em string.
+
+**Extensão do fake (ainda não está no servidor real):** o parâmetro opcional ``metric``
+(``obligated``/``outlay``/``empenhado``/``liquidado``/``pago``; padrão ``obligated`` nos EUA e
+``pago`` no Brasil), ``metric`` nos resultados e nas claims do ``verify_answer`` e
+``reason: "metric_mismatch"``. O schema do recibo ainda não aceita ``metric`` nos values, então a
+métrica de cada recibo fica no índice de ``fixtures.json`` e não dentro do recibo.
+
+O ``verify_answer`` daqui é simples de propósito: casa os números do texto com
+``values[].amount`` dos recibos citados, exigindo a mesma métrica. Basta para a demo e para os testes.
 """
 
 from __future__ import annotations
@@ -15,25 +23,19 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from pathlib import Path
 from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
-from mcp.server.fastmcp.utilities.func_metadata import ArgModelBase
-from pydantic import BaseModel, Field, create_model
 
 FIXTURES_PATH = Path(__file__).with_name("fixtures.json")
 
 Metric = Literal["obligated", "outlay", "empenhado", "liquidado", "pago"]
+Country = Literal["US", "BR"]
 
 RECEIPT_RE = re.compile(r"rcpt_[0-9a-f]{8}")
-
-
-class Period(BaseModel):
-    type: Literal["fiscal_year", "calendar_year"]
-    value: int
 
 
 # ---------------------------------------------------------------------------
@@ -42,8 +44,14 @@ class Period(BaseModel):
 
 
 def _sha256(data: Any) -> str:
-    raw = json.dumps(data, sort_keys=True, ensure_ascii=False).encode()
+    """SHA-256 do JSON canônico (regra 7 de contracts/tools.md)."""
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(raw).hexdigest()
+
+
+def error(code: str, message: str) -> dict[str, Any]:
+    """Erro do contrato: ``{"error": {"code", "message"}}``."""
+    return {"error": {"code": code, "message": message}}
 
 
 class FakeData:
@@ -51,15 +59,17 @@ class FakeData:
 
     def __init__(self, path: Path = FIXTURES_PATH) -> None:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        self.sources: dict[str, list[str]] = raw["sources"]
+        self.countries: dict[str, dict[str, Any]] = raw["countries"]
         self.agencies: list[dict[str, Any]] = raw["agencies"]
         self.index: list[dict[str, Any]] = raw["index"]
-        self.fx: dict[str, Any] = raw["fx"]
+        self.fx_receipt: str = raw["fx"]["receipt"]
         self.receipts: dict[str, dict[str, Any]] = {}
         for rec in raw["receipts"]:
             rec = dict(rec)
             rec.setdefault("response_sha256", _sha256(rec["excerpt"]))
             self.receipts[rec["id"]] = rec
+        # receipt_id -> métrica (recibos derivados e o PTAX não têm).
+        self.receipt_metrics: dict[str, str] = {row["receipt"]: row["metric"] for row in self.index}
 
     def resolve_agency(self, name: str) -> dict[str, Any] | None:
         wanted = name.strip().lower()
@@ -68,23 +78,29 @@ class FakeData:
                 return agency
         return None
 
-    def find(self, tool: str, agency_key: str, metric: str, period: Period) -> dict[str, Any] | None:
+    def agency_in_text(self, text: str) -> dict[str, Any] | None:
+        low = text.lower()
+        for agency in self.agencies:
+            if any(re.search(rf"\b{re.escape(alias)}\b", low) for alias in agency["aliases"] if len(alias) > 2):
+                return agency
+        return None
+
+    def period(self, country: str, fiscal_year: int) -> str:
+        return f"{self.countries[country]['period_prefix']}{fiscal_year}"
+
+    def find(self, tool: str, agency_key: str, metric: str, fiscal_year: int) -> dict[str, Any] | None:
         for row in self.index:
             if (
                 row["tool"] == tool
                 and row["agency"] == agency_key
                 and row["metric"] == metric
-                and row["period"] == {"type": period.type, "value": period.value}
+                and row["fiscal_year"] == fiscal_year
             ):
                 return self.receipts[row["receipt"]]
         return None
 
-    def available_periods(self, tool: str, agency_key: str, metric: str) -> list[str]:
-        return [
-            f"{r['period']['type']} {r['period']['value']}"
-            for r in self.index
-            if r["tool"] == tool and r["agency"] == agency_key and r["metric"] == metric
-        ]
+    def available_years(self, agency_key: str, metric: str) -> list[int]:
+        return sorted({r["fiscal_year"] for r in self.index if r["agency"] == agency_key and r["metric"] == metric})
 
 
 # ---------------------------------------------------------------------------
@@ -193,11 +209,19 @@ def _metric_near(text: str, start: int, end: int) -> str | None:
                 best = (dist, metric)
     return best[1] if best else None
 
-
 def verify_text(
-    text: str, receipts: dict[str, dict[str, Any]], allowed_ids: list[str] | None
+    text: str,
+    receipts: dict[str, dict[str, Any]],
+    allowed_ids: list[str] | None,
+    receipt_metrics: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Verifica cada número monetário do texto contra os recibos citados logo depois dele."""
+    """Verifica cada número monetário do texto contra os recibos citados logo depois dele.
+
+    Devolve ``{"claims": [...], "all_verified": bool}`` (contrato de ``verify_answer``). Cada claim
+    tem ``text_span, amount, unit, status, receipt_id`` e, como extensão do fake, ``metric`` (a
+    métrica que o texto diz) e ``reason: "metric_mismatch"`` quando o valor bate mas a métrica não.
+    """
+    receipt_metrics = receipt_metrics or {}
     # Mascara as citações para que o hex do id não vire "número".
     masked = RECEIPT_RE.sub(lambda m: " " * len(m.group()), text)
     candidates: list[dict[str, Any]] = []
@@ -218,49 +242,38 @@ def verify_text(
             {"m": m, "stated": stated, "sig": _sig_digits(norm, bool(scale_word)), "currency": currency}
         )
 
-    items: list[dict[str, Any]] = []
+    claims: list[dict[str, Any]] = []
     for i, cand in enumerate(candidates):
         m = cand["m"]
         limit = candidates[i + 1]["m"].start() if i + 1 < len(candidates) else len(text)
         cited = RECEIPT_RE.findall(text[m.end() : min(limit, m.end() + 80)])
         metric = _metric_near(masked, m.start(), m.end())
-        item = {
+        claim: dict[str, Any] = {
             "text_span": text[m.start() : m.end()].strip(),
-            "value": cand["stated"],
-            "currency": cand["currency"],
+            "amount": cand["stated"],
+            "unit": cand["currency"],
             "metric": metric,
             "status": "unverified",
-            "receipt_id": cited[0] if cited else None,
-            "reason": "no_receipt",
+            "receipt_id": None,
         }
-        valid = [
-            rid
-            for rid in cited
-            if rid in receipts and (not allowed_ids or rid in allowed_ids)
-        ]
-        if valid:
-            item["receipt_id"] = valid[0]
-            item["reason"] = "value_mismatch"
-            for rid in valid:
-                for v in receipts[rid]["values"]:
-                    currency_ok = cand["currency"] in (None, v["currency"])
-                    if not currency_ok or not _amount_matches(
-                        cand["stated"], cand["sig"], v["amount"]
-                    ):
-                        continue
-                    if v["metric"] is None or v["metric"] == metric:
-                        item.update(
-                            status="verified",
-                            reason=None,
-                            receipt_id=rid,
-                            currency=cand["currency"] or v["currency"],
-                        )
-                        break
-                    item.update(reason="metric_mismatch", receipt_id=rid)
-                if item["status"] == "verified":
+        valid = [rid for rid in cited if rid in receipts and (not allowed_ids or rid in allowed_ids)]
+        for rid in valid:
+            for v in receipts[rid]["values"]:
+                unit_ok = cand["currency"] in (None, v["unit"])
+                if not unit_ok or not _amount_matches(cand["stated"], cand["sig"], v["amount"]):
+                    continue
+                receipt_metric = v.get("metric") or receipt_metrics.get(rid)
+                if receipt_metric is None or receipt_metric == metric:
+                    claim.update(status="verified", receipt_id=rid, unit=cand["currency"] or v["unit"])
                     break
-        items.append(item)
-    return {"items": items, "all_verified": all(i["status"] == "verified" for i in items)}
+                claim.update(reason="metric_mismatch", receipt_id=rid)
+            if claim["status"] == "verified":
+                claim.pop("reason", None)
+                break
+        if claim["status"] != "verified" and claim["receipt_id"] is None and valid:
+            claim["receipt_id"] = valid[0]  # citou um recibo válido, mas o valor não confere
+        claims.append(claim)
+    return {"claims": claims, "all_verified": all(c["status"] == "verified" for c in claims)}
 
 
 # ---------------------------------------------------------------------------
@@ -279,149 +292,222 @@ def create_server(
         port=port,
     )
 
-    def _lookup(
-        tool: str, source: str, agency: str, metric: str, period: Period
-    ) -> dict[str, Any]:
-        if source not in data.sources:
-            raise ToolError(f"unknown source '{source}'. Known sources: {sorted(data.sources)}")
-        if metric not in data.sources[source]:
-            raise ToolError(
-                f"metric '{metric}' is not available for source '{source}'. "
-                f"Available metrics for '{source}': {data.sources[source]}"
+    def _setup(country: str, metric: str | None) -> tuple[dict[str, Any], str] | dict[str, Any]:
+        """Valida país e métrica. Devolve ``(config do país, métrica)`` ou um erro."""
+        cfg = data.countries.get(country)
+        if cfg is None:
+            return error("bad_params", f"unknown country '{country}'. Use one of {sorted(data.countries)}")
+        metric = metric or cfg["default_metric"]
+        if metric not in cfg["metrics"]:
+            return error(
+                "bad_params",
+                f"metric '{metric}' is not available for country '{country}'. "
+                f"Available metrics for '{country}': {cfg['metrics']}",
             )
-        entry = data.resolve_agency(agency)
-        if entry is None or entry["source"] != source:
-            return {
-                "values": [],
-                "receipt_ids": [],
-                "note": f"no data found for agency '{agency}' in source '{source}'",
-            }
-        receipt = data.find(tool, entry["key"], metric, period)
-        if receipt is None:
-            available = data.available_periods(tool, entry["key"], metric)
-            return {
-                "values": [],
-                "receipt_ids": [],
-                "note": (
-                    f"no data found for '{agency}' / {metric} / {period.type} {period.value}. "
-                    f"Available periods: {available or 'none'}"
-                ),
-            }
-        return {"values": receipt["values"], "receipt_ids": [receipt["id"]]}
+        return cfg, metric
+
+    def _agency(country: str, agency: str | None, query: str | None = None) -> dict[str, Any] | None:
+        entry = data.resolve_agency(agency) if agency else None
+        if entry is None and not agency and query:
+            entry = data.agency_in_text(query)
+        return entry if entry is not None and entry["country"] == country else None
+
+    def _no_data(what: str, entry: dict[str, Any] | None, metric: str, fiscal_year: int) -> dict[str, Any]:
+        if entry is None:
+            return error("not_found", f"no agency found for {what}")
+        years = data.available_years(entry["key"], metric)
+        return error(
+            "not_found",
+            f"no data for '{entry['name']}' / {metric} / fiscal_year {fiscal_year}. "
+            f"Available fiscal years: {years or 'none'}",
+        )
+
+    def _ok(result: dict[str, Any], receipt_ids: list[str]) -> dict[str, Any]:
+        return {"result": result, "receipt_ids": receipt_ids}
 
     @server.tool()
     def search_spending(
-        source: str,
-        agency: str,
-        metric: Metric,
-        period: Period,
-        category: str | None = None,
+        country: Country,
+        query: str,
+        fiscal_year: int,
+        agency: str | None = None,
+        limit: int = 10,
+        metric: Metric | None = None,
     ) -> dict[str, Any]:
-        """Search spending of an agency for a metric and period. Returns values and receipt_ids.
+        """Find awards or expenses matching a keyword. Returns total_amount, unit, period and items.
 
-        source: 'usaspending' (metrics obligated, outlay) or 'portal_transparencia'
-        (metrics empenhado, liquidado, pago). period.type: fiscal_year or calendar_year.
+        country: 'US' (metrics obligated, outlay; fiscal year) or 'BR' (metrics empenhado,
+        liquidado, pago; calendar year). metric is optional: default obligated (US) / pago (BR).
         """
-        if category:
-            return {
-                "values": [],
-                "receipt_ids": [],
-                "note": "category filter is not supported by the fake server",
-            }
-        return _lookup("agency_total", source, agency, metric, period)
+        if not 1 <= limit <= 50:
+            return error("bad_params", "limit must be between 1 and 50")
+        setup = _setup(country, metric)
+        if isinstance(setup, dict):
+            return setup
+        _, metric = setup
+        entry = _agency(country, agency, query)
+        if entry is None:
+            return _no_data(f"'{agency or query}' in {country}", None, metric, fiscal_year)
+        receipt = data.find("search_spending", entry["key"], metric, fiscal_year)
+        if receipt is not None:
+            items = receipt["excerpt"]["items"][:limit]
+            total = receipt["excerpt"]["total"]
+        else:  # sem busca nas fixtures: devolve só o total da agência (sem itens inventados)
+            receipt = data.find("agency_summary", entry["key"], metric, fiscal_year)
+            if receipt is None:
+                return _no_data(f"'{agency or query}'", entry, metric, fiscal_year)
+            items = []
+            total = receipt["values"][0]["amount"]
+        unit = data.countries[country]["unit"]
+        result = {
+            "total_amount": total,
+            "unit": unit,
+            "period": data.period(country, fiscal_year),
+            "metric": metric,
+            "items": items,
+        }
+        return _ok(result, [receipt["id"]])
 
     @server.tool()
     def agency_summary(
-        source: str, agency: str, metric: Metric, period: Period
+        country: Country, agency: str, fiscal_year: int, metric: Metric | None = None
     ) -> dict[str, Any]:
-        """Total spending of an agency for one metric and period. Returns values and receipt_ids."""
-        return _lookup("agency_total", source, agency, metric, period)
+        """Total spending of one agency (US) or órgão (BR) in a year, for one metric.
+
+        metric is optional: default obligated (US) / pago (BR). The amount field is named
+        `<metric>_amount` (e.g. obligated_amount, pago_amount) and `metric` is also returned.
+        """
+        setup = _setup(country, metric)
+        if isinstance(setup, dict):
+            return setup
+        _, metric = setup
+        entry = _agency(country, agency)
+        receipt = data.find("agency_summary", entry["key"], metric, fiscal_year) if entry else None
+        if entry is None or receipt is None:
+            return _no_data(f"'{agency}' in {country}", entry, metric, fiscal_year)
+        result = {
+            "agency_name": entry["name"],
+            "agency_code": entry["code"],
+            f"{metric}_amount": receipt["values"][0]["amount"],
+            "metric": metric,
+            "unit": data.countries[country]["unit"],
+            "period": data.period(country, fiscal_year),
+        }
+        return _ok(result, [receipt["id"]])
 
     @server.tool()
     def top_recipients(
-        source: str, agency: str, metric: Metric, period: Period, limit: int = 5
+        country: Country,
+        fiscal_year: int,
+        agency: str | None = None,
+        query: str | None = None,
+        limit: int = 10,
+        metric: Metric | None = None,
     ) -> dict[str, Any]:
-        """Top recipients of an agency's spending for one metric and period."""
-        result = _lookup("top_recipients", source, agency, metric, period)
-        result["values"] = result["values"][: max(limit, 0)]
-        return result
+        """Largest recipients in a year, optionally filtered by agency or keyword.
 
-    def _convert_currency(amount: float, from_: str, to: str, date: str) -> dict[str, Any]:
-        """Convert an amount between USD and BRL using the BCB PTAX rate of a date (YYYY-MM-DD).
-
-        Returns value and receipt_ids (a derived receipt plus the PTAX receipt).
+        metric is optional: default obligated (US) / pago (BR).
         """
-        pair = (from_.upper(), to.upper())
-        rate = data.fx["rate"]
-        if pair == ("USD", "BRL"):
-            value = round(amount * rate, 2)
-        elif pair == ("BRL", "USD"):
-            value = round(amount / rate, 2)
+        if not 1 <= limit <= 50:
+            return error("bad_params", "limit must be between 1 and 50")
+        setup = _setup(country, metric)
+        if isinstance(setup, dict):
+            return setup
+        _, metric = setup
+        entry = _agency(country, agency, query)
+        receipt = data.find("top_recipients", entry["key"], metric, fiscal_year) if entry else None
+        if entry is None or receipt is None:
+            return _no_data(f"'{agency or query}' in {country}", entry, metric, fiscal_year)
+        recipients = [{"name": v["label"], "amount": v["amount"]} for v in receipt["values"][:limit]]
+        result = {
+            "recipients": recipients,
+            "unit": data.countries[country]["unit"],
+            "period": data.period(country, fiscal_year),
+            "metric": metric,
+        }
+        return _ok(result, [receipt["id"]])
+
+    @server.tool()
+    def convert_currency(
+        receipt_id: str,
+        value_label: str,
+        to_unit: Literal["USD", "BRL"],
+        rate: Literal["ptax_period_average", "ptax_on_date"],
+        date: str | None = None,
+    ) -> dict[str, Any]:
+        """Convert one value of an existing receipt (by its `label`) using the BCB PTAX rate.
+
+        `date` (YYYY-MM-DD) is required when rate is ptax_on_date. Returns amount, unit, rate,
+        rate_period; receipt_ids = [derived receipt, PTAX receipt].
+        """
+        source = data.receipts.get(receipt_id)
+        if source is None:
+            return error("not_found", f"receipt '{receipt_id}' not found")
+        value = next((v for v in source["values"] if v["label"] == value_label), None)
+        if value is None:
+            labels = [v["label"] for v in source["values"]]
+            return error("not_found", f"receipt '{receipt_id}' has no value labelled '{value_label}'. Labels: {labels}")
+        if value["unit"] not in ("USD", "BRL"):
+            return error("bad_params", f"cannot convert a value in '{value['unit']}'")
+        if value["unit"] == to_unit:
+            return error("bad_params", f"value is already in {to_unit}")
+        if rate == "ptax_on_date" and not date:
+            return error("bad_params", "date is required when rate is ptax_on_date")
+        ptax = data.receipts[data.fx_receipt]
+        ptax_rate = ptax["values"][0]["amount"]
+        if to_unit == "BRL":
+            amount, code = round(value["amount"] * ptax_rate, 2), "amount * rate"
         else:
-            raise ToolError(f"unsupported currency pair {pair[0]}->{pair[1]} (fake supports USD/BRL)")
+            amount, code = round(value["amount"] / ptax_rate, 2), "amount / rate"
+        rate_period = date if rate == "ptax_on_date" else value["period"]
+        result = {"amount": amount, "unit": to_unit, "rate": ptax_rate, "rate_period": rate_period}
         derived = {
-            "id": "rcpt_" + _sha256([amount, pair, date, value])[:8],
+            "id": "rcpt_" + _sha256([receipt_id, value_label, to_unit, rate, date])[:8],
             "kind": "derived",
-            "source": "sandcovery",
-            "method": "POST",
-            "endpoint": "/sandbox/run",
-            "params": {"amount": amount, "from": pair[0], "to": pair[1], "date": date},
-            "request_url": "https://sandcovery.invalid/run",
-            "public_url": data.receipts[data.fx["receipt"]]["public_url"],
+            "source": "spendproof",
+            "method": "COMPUTE",
+            "endpoint": "convert_currency",
+            "params": {"receipt_id": receipt_id, "value_label": value_label, "to_unit": to_unit, "rate": rate, "date": date},
+            "request_url": None,
+            "public_url": None,
             "retrieved_at": "2026-12-12T20:00:11Z",
-            "excerpt": {"value": value},
-            "response_sha256": _sha256({"value": value}),
+            "response_sha256": _sha256(result),
+            "excerpt": result,
             "values": [
-                {"label": f"{amount} {pair[0]} in {pair[1]}", "amount": value, "currency": pair[1], "metric": None, "period": None}
+                {"label": f"{value_label} ({to_unit})", "amount": amount, "unit": to_unit, "period": value["period"]}
             ],
             "derived": {
-                "inputs": [data.fx["receipt"]],
-                "code": f"amount * {rate}" if pair[0] == "USD" else f"amount / {rate}",
-                "stdout_sha256": _sha256(str(value)),
+                "inputs": [receipt_id, ptax["id"]],
+                "code": code,
+                "stdout_sha256": hashlib.sha256(str(amount).encode()).hexdigest(),
             },
         }
         data.receipts[derived["id"]] = derived
-        return {"value": value, "receipt_ids": [derived["id"], data.fx["receipt"]]}
-
-    # O contrato chama o argumento de `from`, que é palavra reservada em Python.
-    # O FastMCP monta o schema a partir da assinatura, então trocamos o modelo de
-    # argumentos da tool por um com o alias `from` (API interna do mcp 1.x).
-    def convert_currency(**kwargs: Any) -> dict[str, Any]:
-        return _convert_currency(kwargs["amount"], kwargs["from"], kwargs["to"], kwargs["date"])
-
-    tool = server._tool_manager.add_tool(
-        convert_currency, name="convert_currency", description=_convert_currency.__doc__
-    )
-    args_model = create_model(
-        "convert_currencyArguments",
-        __base__=ArgModelBase,
-        amount=(float, ...),
-        from_=(str, Field(..., alias="from")),
-        to=(str, ...),
-        date=(str, ...),
-    )
-    tool.fn_metadata = tool.fn_metadata.model_copy(update={"arg_model": args_model})
-    tool.parameters = args_model.model_json_schema(by_alias=True)
+        return _ok(result, [derived["id"], ptax["id"]])
 
     @server.tool()
     def compute(receipt_ids: list[str], code: str) -> dict[str, Any]:
-        """Run Python code over receipts in a sandbox (not available in the fake server)."""
-        raise ToolError("compute is not available in the fake server (it needs the Sandcovery sandbox)")
+        """Run Python over receipt values in a sandbox (not available in the fake server)."""
+        return error("upstream_error", "compute is not available in the fake server (it needs the Sandcovery sandbox)")
 
     @server.tool()
-    def get_receipt(id: str) -> dict[str, Any]:
-        """Return the full receipt with this id."""
-        if id not in data.receipts:
-            raise ToolError(f"receipt '{id}' not found")
-        return data.receipts[id]
+    def get_receipt(receipt_id: str) -> dict[str, Any]:
+        """Return the full receipt with this id, plus its public page URL."""
+        receipt = data.receipts.get(receipt_id)
+        if receipt is None:
+            return error("not_found", f"receipt '{receipt_id}' not found")
+        base = os.environ.get("SPENDPROOF_PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/")
+        return _ok({"receipt": receipt, "page_url": f"{base}/r/{receipt_id}"}, [receipt_id])
 
     @server.tool()
     def verify_answer(text: str, receipt_ids: list[str] | None = None) -> dict[str, Any]:
         """Check every number in an answer against the receipts cited right after it.
 
-        Returns items (text_span, value, currency, metric, status, receipt_id, reason) and all_verified.
+        Returns claims (text_span, amount, unit, metric, status, receipt_id, reason?) and all_verified.
+        When receipt_ids is omitted, the [rcpt_xxxxxxxx] tags in the text are used.
         """
-        return verify_text(text, data.receipts, receipt_ids)
+        result = verify_text(text, data.receipts, receipt_ids, data.receipt_metrics)
+        return _ok(result, [])
 
     return server
 

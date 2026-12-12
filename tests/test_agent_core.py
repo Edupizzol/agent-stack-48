@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -18,14 +19,9 @@ from agent.core import Plan, PlanError, PlanStep, execute_plan, plan_question
 from agent.dev.fake_server import create_server
 from agent.llm import FunctionCall, LLMResponse, Message
 
-NASA_ARGS = {
-    "source": "usaspending",
-    "agency": "NASA",
-    "metric": "obligated",
-    "period": {"type": "fiscal_year", "value": 2025},
-}
+NASA_ARGS = {"country": "US", "agency": "NASA", "fiscal_year": 2025, "metric": "obligated"}
 PLAN_JSON = {
-    "steps": [{"tool": "search_spending", "args": NASA_ARGS, "why": "Buscar o total obligated da NASA no FY2025"}],
+    "steps": [{"tool": "agency_summary", "args": NASA_ARGS, "why": "Buscar o total obligated da NASA no FY2025"}],
     "assumptions": ["Interpretei 'spent' como obligated, FY2025"],
 }
 GOOD_ANSWER = "NASA obligated $25.38 billion in FY2025 (fiscal year) [rcpt_a1b2c3d4]."
@@ -85,7 +81,7 @@ def call(name: str, args: dict[str, Any]) -> LLMResponse:
 
 
 def make_plan(n_steps: int = 1) -> Plan:
-    step = PlanStep(tool="search_spending", args=NASA_ARGS, why="x")
+    step = PlanStep(tool="agency_summary", args=NASA_ARGS, why="x")
     return Plan(run_id="run_deadbeef", question="How much did NASA obligate in FY2025?", steps=[step] * n_steps, assumptions=[])
 
 
@@ -106,11 +102,11 @@ def test_plan_question_nao_chama_nenhuma_tool():
 
     plan = with_session(scenario)
     assert plan.run_id.startswith("run_") and len(plan.run_id) == 12
-    assert plan.steps[0].tool == "search_spending" and plan.steps[0].args == NASA_ARGS
+    assert plan.steps[0].tool == "agency_summary" and plan.steps[0].args == NASA_ARGS
     assert plan.assumptions == ["Interpretei 'spent' como obligated, FY2025"]
     call_ = llm.calls[0]
     assert call_["json_mode"] is True and call_["tools"] is None
-    assert "search_spending" in call_["messages"][0].text  # o modelo vê as tools disponíveis
+    assert "agency_summary" in call_["messages"][0].text  # o modelo vê as tools disponíveis
     assert "verify_answer" not in call_["messages"][0].text
 
 
@@ -167,7 +163,7 @@ def test_aprovar_emite_eventos_na_ordem_e_verifica():
     assert [e.type for e in events] == ["plan_approved", "tool_call", "tool_result", "answer", "verification", "done"]
     by = {e.type: e.data for e in events}
     assert by["plan_approved"] == {"run_id": "run_deadbeef", "edited": False}
-    assert by["tool_call"] == {"step": 1, "tool": "search_spending", "args": NASA_ARGS}
+    assert by["tool_call"] == {"step": 1, "tool": "agency_summary", "args": NASA_ARGS}
     assert by["tool_result"]["receipt_ids"] == ["rcpt_a1b2c3d4"] and by["tool_result"]["step"] == 1
     assert "obligat" in by["tool_result"]["summary"].lower()
     assert by["answer"]["receipt_ids"] == ["rcpt_a1b2c3d4"] and by["answer"]["text"] == GOOD_ANSWER
@@ -175,12 +171,12 @@ def test_aprovar_emite_eventos_na_ordem_e_verifica():
     assert by["verification"]["all_verified"] is True
     assert by["verification"]["items"][0]["status"] == "verified"
     assert by["done"] == {"status": "ok"}
-    assert spy.calls == ["search_spending", "verify_answer"]
+    assert spy.calls == ["agency_summary", "verify_answer"]
     # o modelo recebe o resultado do passo e NÃO recebe verify_answer como tool
     first = llm.calls[0]
     assert "rcpt_a1b2c3d4" in first["messages"][0].text
     assert "verify_answer" not in {d.name for d in first["tools"]}
-    assert "search_spending" in {d.name for d in first["tools"]}
+    assert "agency_summary" in {d.name for d in first["tools"]}
 
 
 def test_plan_approved_reflete_edited():
@@ -191,7 +187,7 @@ def test_plan_approved_reflete_edited():
 def test_modelo_pode_chamar_tool_extra_para_completar_a_resposta():
     ou = {**NASA_ARGS, "metric": "outlay"}
     llm = ScriptedLLM([
-        call("search_spending", ou),
+        call("agency_summary", ou),
         text("NASA obligated $25.38 billion [rcpt_a1b2c3d4] and outlays were $24.05 billion [rcpt_b2c3d4e5] in FY2025."),
     ])
     events = with_session(lambda spy: collect(make_plan(), spy, llm))
@@ -201,17 +197,18 @@ def test_modelo_pode_chamar_tool_extra_para_completar_a_resposta():
     assert [e.data["step"] for e in events if e.type == "tool_call"] == [1, 2]
     assert events[-2].data["all_verified"] is True
     # a resposta da tool volta para o modelo como function response
-    assert llm.calls[1]["messages"][-1].function_responses[0].name == "search_spending"
+    assert llm.calls[1]["messages"][-1].function_responses[0].name == "agency_summary"
 
 
 def test_erro_de_tool_vai_para_o_modelo_e_o_agente_diz_que_nao_achou():
     bad_metric = {**NASA_ARGS, "metric": "pago"}
-    plan = Plan("run_deadbeef", "q", [PlanStep("search_spending", bad_metric, "x")], [])
+    plan = Plan("run_deadbeef", "q", [PlanStep("agency_summary", bad_metric, "x")], [])
     llm = ScriptedLLM([text("I did not find that metric for NASA.")])
     events = with_session(lambda spy: collect(plan, spy, llm))
     result = next(e for e in events if e.type == "tool_result")
-    assert result.data["receipt_ids"] == [] and result.data["summary"].startswith("erro:")
-    assert '"error"' in llm.calls[0]["messages"][0].text
+    assert result.data["receipt_ids"] == []
+    assert result.data["summary"].startswith("erro: bad_params: metric 'pago' is not available")
+    assert '"error"' in llm.calls[0]["messages"][0].text and '"bad_params"' in llm.calls[0]["messages"][0].text
     assert events[-1].data == {"status": "ok"} and events[-2].data["all_verified"] is True
 
 
@@ -220,7 +217,7 @@ def test_erro_de_tool_vai_para_o_modelo_e_o_agente_diz_que_nao_achou():
 
 def test_max_steps_limita_as_chamadas_de_tool_do_modelo():
     def always_call(i, messages, tools):
-        return call("search_spending", NASA_ARGS) if tools else text("I did not find more data.")
+        return call("agency_summary", NASA_ARGS) if tools else text("I did not find more data.")
 
     llm = ScriptedLLM(always_call)
 
@@ -248,7 +245,7 @@ def test_max_steps_corta_tambem_os_passos_do_plano():
 
 
 def test_chamadas_em_lote_acima_do_limite_recebem_erro_sem_executar():
-    batch = LLMResponse(function_calls=[FunctionCall("search_spending", NASA_ARGS) for _ in range(3)])
+    batch = LLMResponse(function_calls=[FunctionCall("agency_summary", NASA_ARGS) for _ in range(3)])
     llm = ScriptedLLM([batch, text("I did not find more data.")])
     events, spy = with_session(lambda spy: _both(spy, llm))
     assert len(spy.non_verify_calls) == 2
@@ -305,6 +302,137 @@ def test_erro_emite_error_e_depois_done():
     assert events[-2].type == "error" and "API fora do ar" in events[-2].data["message"]
     assert events[-1].type == "done" and events[-1].data == {"status": "error"}
     assert "answer" not in [e.type for e in events]
+
+
+# Contrato oficial: result/receipt_ids/error e claims -> VerifyItem ----------------
+
+
+class StubSession(SpySession):
+    """Sessão que troca a resposta de algumas tools por um resultado roteirizado."""
+
+    def __init__(self, session, overrides: dict[str, Any]):
+        super().__init__(session)
+        self.overrides = overrides
+
+    async def call_tool(self, name, args=None, *a, **kw):
+        if name in self.overrides:
+            self.calls.append(name)
+            return self.overrides[name]
+        return await super().call_tool(name, args, *a, **kw)
+
+
+def mcp_result(payload: Any, *, is_error: bool = False):
+    return SimpleNamespace(
+        content=[SimpleNamespace(type="text", text=json.dumps(payload))],
+        structuredContent=payload if isinstance(payload, dict) else None,
+        isError=is_error,
+    )
+
+
+def verify_payload(claims: list[dict[str, Any]], all_verified: bool | None = None):
+    ok = all(c["status"] == "verified" for c in claims)
+    return mcp_result({"result": {"claims": claims, "all_verified": ok if all_verified is None else all_verified}, "receipt_ids": []})
+
+
+def run_stub(overrides: dict[str, Any], llm: ScriptedLLM, plan: Plan | None = None):
+    async def scenario(spy):
+        stub = StubSession(spy, overrides)
+        return await collect(plan or make_plan(), stub, llm), stub
+
+    return with_session(scenario)
+
+
+def test_desembrulha_result_e_usa_os_receipt_ids_do_nivel_de_cima():
+    payload = {
+        "result": {"agency_name": "NASA", "obligated_amount": 25384000000.0, "unit": "USD", "period": "FY2025", "note": "rcpt_00000000"},
+        "receipt_ids": ["rcpt_a1b2c3d4"],
+    }
+    llm = ScriptedLLM([text(GOOD_ANSWER)])
+    events, _ = run_stub({"agency_summary": mcp_result(payload)}, llm)
+    result = next(e for e in events if e.type == "tool_result").data
+    assert result["receipt_ids"] == ["rcpt_a1b2c3d4"]  # não pega o id solto dentro do result
+    assert "NASA" in result["summary"] and "obligated" in result["summary"] and "FY2025" in result["summary"]
+    # o modelo lê o JSON do servidor, com os receipt_ids, para poder citá-los
+    prompt = llm.calls[0]["messages"][0].text
+    assert '"output"' in prompt and '"receipt_ids"' in prompt and '"obligated_amount": 25384000000.0' in prompt
+    assert [e.type for e in events][-1] == "done"
+
+
+@pytest.mark.parametrize("is_error_flag", [False, True])
+def test_tool_que_devolve_error_vira_tool_result_com_erro(is_error_flag):
+    err = {"error": {"code": "rate_limited", "message": "slow down"}}
+    llm = ScriptedLLM([text("I did not find the data.")])
+    events, _ = run_stub({"agency_summary": mcp_result(err, is_error=is_error_flag)}, llm)
+    result = next(e for e in events if e.type == "tool_result").data
+    assert result == {"step": 1, "tool": "agency_summary", "receipt_ids": [], "summary": "erro: rate_limited: slow down"}
+    # o modelo recebe o erro do contrato, não um "output"
+    prompt = llm.calls[0]["messages"][0].text
+    assert '"error": {' in prompt and '"rate_limited"' in prompt and '"output"' not in prompt
+    assert events[-1].data == {"status": "ok"}
+
+
+def test_error_de_tool_extra_chamada_pelo_modelo_volta_como_function_response_de_erro():
+    err = {"error": {"code": "upstream_error", "message": "USAspending is down"}}
+    llm = ScriptedLLM([call("top_recipients", {"country": "US", "fiscal_year": 2025}), text("I did not find it.")])
+    events, _ = run_stub({"top_recipients": mcp_result(err)}, llm)
+    fr = llm.calls[1]["messages"][-1].function_responses[0]
+    assert fr.response == {"error": {"code": "upstream_error", "message": "USAspending is down"}}
+    assert [e for e in events if e.type == "tool_result"][-1].data["summary"] == "erro: upstream_error: USAspending is down"
+
+
+def test_claims_com_metric_e_reason_viram_verify_items():
+    claims = [
+        {"text_span": "$25.38 billion", "amount": 25380000000.0, "unit": "USD", "metric": "outlay", "status": "unverified",
+         "receipt_id": "rcpt_a1b2c3d4", "reason": "metric_mismatch"},
+    ]
+    llm = ScriptedLLM([text("NASA outlays were $25.38 billion [rcpt_a1b2c3d4]."), text(GOOD_ANSWER)])
+    events, spy = run_stub({"verify_answer": verify_payload(claims)}, llm)
+    first = next(e for e in events if e.type == "verification").data
+    # 2 chamadas de verify (a resposta e a correção): as duas devolvem a mesma claim ruim
+    assert spy.calls.count("verify_answer") == 2
+    assert first == {
+        "all_verified": False,
+        "items": [{
+            "text_span": "$25.38 billion", "value": 25380000000.0, "currency": "USD", "metric": "outlay",
+            "status": "unverified", "receipt_id": "rcpt_a1b2c3d4", "reason": "metric_mismatch",
+        }],
+    }
+    assert "metric_mismatch" in llm.calls[1]["messages"][-1].text  # a correção cita o motivo
+
+
+def test_claims_sem_metric_nem_reason_ainda_funcionam_e_o_reason_e_derivado():
+    claims = [
+        {"text_span": "$25.38 billion", "amount": 25380000000.0, "unit": "USD", "status": "verified", "receipt_id": "rcpt_a1b2c3d4"},
+        {"text_span": "$9 billion", "amount": 9e9, "unit": "USD", "status": "unverified", "receipt_id": None},
+        {"text_span": "$7 billion", "amount": 7e9, "unit": "USD", "status": "unverified", "receipt_id": "rcpt_a1b2c3d4"},
+    ]
+    llm = ScriptedLLM([text(BAD_ANSWER), text(BAD_ANSWER)])
+    events, _ = run_stub({"verify_answer": verify_payload(claims)}, llm)
+    items = next(e for e in events if e.type == "verification").data["items"]
+    assert [i["metric"] for i in items] == [None, None, None]
+    assert [(i["status"], i["reason"]) for i in items] == [
+        ("verified", None), ("unverified", "no_receipt"), ("unverified", "value_mismatch"),
+    ]
+    assert items[0]["value"] == 25380000000.0 and items[0]["currency"] == "USD"
+    assert next(e for e in events if e.type == "verification").data["all_verified"] is False
+
+
+def test_verify_all_verified_do_servidor_falso_nao_passa_por_cima_das_claims():
+    claims = [{"text_span": "$1", "amount": 1.0, "unit": "USD", "status": "unverified", "receipt_id": None}]
+    llm = ScriptedLLM([text(BAD_ANSWER), text(BAD_ANSWER)])
+    events, _ = run_stub({"verify_answer": verify_payload(claims, all_verified=True)}, llm)
+    assert next(e for e in events if e.type == "verification").data["all_verified"] is False
+
+
+def test_verify_answer_com_error_ou_fora_do_contrato_emite_error_e_done():
+    err = mcp_result({"error": {"code": "upstream_error", "message": "verifier down"}})
+    events, _ = run_stub({"verify_answer": err}, ScriptedLLM([text(GOOD_ANSWER)]))
+    assert events[-2].type == "error" and "upstream_error: verifier down" in events[-2].data["message"]
+    assert events[-1].data == {"status": "error"}
+
+    old_format = mcp_result({"result": {"items": [], "all_verified": True}, "receipt_ids": []})
+    events, _ = run_stub({"verify_answer": old_format}, ScriptedLLM([text(GOOD_ANSWER)]))
+    assert events[-2].type == "error" and "fora do contrato" in events[-2].data["message"]
 
 
 # CLI ----------------------------------------------------------------------------

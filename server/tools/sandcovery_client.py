@@ -95,7 +95,7 @@ class SandboxClient(Protocol):
         command: str,
         *,
         cwd: str | None = None,
-        timeout_seconds: int = 20,
+        timeout_seconds: int = 10,
     ) -> ExecResult:
         """Execute ``command`` inside the sandbox without passing host env vars."""
         ...
@@ -266,7 +266,7 @@ class SandcoveryClient:
         command: str,
         *,
         cwd: str | None = None,
-        timeout_seconds: int = 20,
+        timeout_seconds: int = 10,
     ) -> ExecResult:
         """Run a command inside the sandbox with a strict timeout and no host env."""
         timeout_int = max(1, int(timeout_seconds))

@@ -17,23 +17,38 @@ Hard rules (they are checked automatically by verify_answer):
    in square brackets, e.g. "$25.38 billion [rcpt_7f3a9c21]". Use only receipt ids that the
    tools actually returned (the `receipt_ids` field). Never invent or alter an id.
 3. Always say which METRIC the number is (obligated, outlay, empenhado, liquidado or pago)
-   and which kind of YEAR it covers (fiscal year or calendar year), e.g. "obligated in FY2025".
+   and which kind of YEAR it covers (fiscal year or calendar year), e.g. "obligated in FY2025"
+   or "pago in calendar year 2025". The `period` string tells the year type ("FY2025" = fiscal year).
    The metric must be the one in the receipt: never present an `obligated` value as `outlay`.
 4. If the question is ambiguous (for example "spent"), choose a metric and year type
    explicitly, say your choice in the answer, and keep it consistent. If the user may care
    about the other metric, you may also give it, with its own receipt.
-5. If the tools return no data (empty `values`, an error, a note saying nothing was found),
+5. If the tools return no data (an empty result, an `error`, a not_found),
    say clearly that you did not find the data. Never guess or estimate.
 6. Answer in the same language as the user's question. Be concise.
 """
 
 DOMAIN = """\
-Metrics by source:
-- usaspending (United States, fiscal year Oct-Sep): obligated, outlay.
-- portal_transparencia (Brazil, calendar year): empenhado, liquidado, pago.
-Period is {"type": "fiscal_year" | "calendar_year", "value": <year>}.
+How the tools work (contract of the MCP server):
+- Every tool takes `country` ("US" or "BR") and `fiscal_year` (an integer, e.g. 2025),
+  e.g. {"country": "US", "agency": "NASA", "fiscal_year": 2025}.
+- Every success response is {"result": {...}, "receipt_ids": [...]}; every error is
+  {"error": {"code", "message"}}. Error codes: not_found, bad_params, upstream_error,
+  rate_limited, unverifiable. An error is not data: say you did not find it, or fix the arguments.
+- `period` in a result is a string: "FY2025" is a US fiscal year (Oct-Sep); "2025" is a calendar year.
+  US data is by fiscal year; Brazil data is by calendar year.
+- Amounts come with `unit` (USD, BRL, percent, BRL_per_USD). Only convert_currency converts currency.
+Metrics:
+- US: obligated (money committed), outlay (money actually paid out).
+- BR: empenhado (committed), liquidado (verified for payment), pago (paid).
+- If a tool has an optional `metric` argument, pass it explicitly. Its default is obligated for
+  the US and pago for Brazil; the result says which metric it used.
+- If a tool has no `metric` argument, state the metric the number represents from the field name
+  (e.g. `obligated_amount` -> "obligated") and never relabel it as another metric.
 Common mapping for "spent": US -> outlay (money actually paid out) unless the user says
 "obligated"/"committed"/"awarded"; Brazil -> pago (paid), unless the user says "empenhado" or "liquidado".
+If the question asks for several metrics (e.g. "empenhado and pago"), call the tool once per metric:
+each metric has its own receipt.
 """
 
 SYSTEM_PROMPT = (

@@ -2,7 +2,7 @@
 
 Contrato interno compartilhado pelas tasks do Heitor: o núcleo do agente (`agent/core.py`), o backend HTTP (`agent/api.py`), a UI (Native.Builder e o fallback em `web/`) e o MCP fake (`agent/dev/`).
 
-> **Provisório.** O formato do recibo e das tools MCP é do Eduardo (issue #1, A1). Este arquivo copia o que está na issue até a A1 sair. Quando sair, `contracts/receipt.schema.json` e `contracts/tools.md` passam a valer sobre a seção 3 daqui.
+> O formato do recibo e das tools MCP é do Eduardo (A1) e vive em `contracts/tools.md` e `contracts/receipt.schema.json`, que são a fonte da verdade. Este arquivo cobre só o lado do agente: o núcleo (seção 1), o HTTP/SSE que a UI consome (seção 2) e como o agente liga as duas pontas (seção 3).
 
 Regra de ouro: **todo número que o agente afirma tem recibo**, e é citado como `[rcpt_xxxxxxxx]` logo depois do número. Sempre com a **métrica** (`obligated`, `outlay`, `empenhado`, `liquidado`, `pago`) e o **tipo de ano** (`fiscal_year` ou `calendar_year`) explícitos.
 
@@ -100,53 +100,17 @@ async def execute_plan(plan: Plan, *, session, llm, max_steps: int = 8) -> Async
 3. Renderiza o `answer.text` trocando cada `[rcpt_xxxxxxxx]` por um link para `/r/{id}`.
 4. Coloca um selo por número: verde `verified` ou vermelho `unverified` (com o `reason`), a partir de `verification.items`.
 
-## 3. Provisório: recibo e tools MCP (copiado da issue #1)
+## 3. Tools MCP e recibo: contrato oficial
 
-### Recibo
+As tools e o recibo seguem **`contracts/tools.md`** e **`contracts/receipt.schema.json`** (do Eduardo). Esta seção não os repete. O que o agente faz com eles:
 
-```json
-{
-  "id": "rcpt_7f3a9c21",
-  "kind": "source",
-  "source": "usaspending",
-  "method": "POST",
-  "endpoint": "/api/v2/search/spending_by_category/awarding_agency/",
-  "params": {"...": "..."},
-  "request_url": "https://api.usaspending.gov/api/v2/...",
-  "public_url": "https://www.usaspending.gov/agency/...",
-  "retrieved_at": "2026-12-12T20:00:00Z",
-  "response_sha256": "…",
-  "excerpt": {"...": "..."},
-  "values": [
-    {"label": "NASA total obligations", "amount": 25384000000.0, "currency": "USD",
-     "metric": "obligated", "period": {"type": "fiscal_year", "value": 2025}}
-  ],
-  "derived": null
-}
-```
-
-- `kind`: `source` ou `derived`. `source`: `usaspending`, `portal_transparencia`, `bcb_ptax` ou `sandcovery`.
-- Um recibo `derived` traz `derived = {"inputs": [ids], "code": str, "stdout_sha256": str}`.
-
-### Tools MCP
-
-Toda tool que devolve número também devolve `receipt_ids`.
-
-| Tool | Argumentos | Retorno |
-|---|---|---|
-| `search_spending` | `source`, `agency`, `metric`, `period: {type, value}`, `category?` | `{values: [...], receipt_ids}` |
-| `agency_summary` | `source`, `agency`, `metric`, `period` | `{values: [...], receipt_ids}` |
-| `top_recipients` | `source`, `agency`, `metric`, `period`, `limit=5` | `{values: [...], receipt_ids}` |
-| `convert_currency` | `amount`, `from`, `to`, `date` | `{value, receipt_ids}` (recibo `derived` + `bcb_ptax`) |
-| `compute` | `receipt_ids`, `code` | `{result, stdout, receipt_ids}` (recibo `derived`, B3) |
-| `get_receipt` | `id` | recibo completo |
-| `verify_answer` | `text`, `receipt_ids?` | `{items: [VerifyItem], all_verified}` |
-
-- Uma métrica que não existe na fonte dá **erro claro**, nunca troca silenciosa.
-- O `verify_answer` só aceita um número se o valor do recibo tiver a **mesma métrica**.
+- **Respostas.** Sucesso é `{"result": {...}, "receipt_ids": [...]}`: o agente desembrulha o `result` e lê os `receipt_ids` do nível de cima. Erro é `{"error": {"code", "message"}}` (`not_found`, `bad_params`, `upstream_error`, `rate_limited`, `unverifiable`): vira um `tool_result` com `summary` `"erro: <code>: <message>"` e sem `receipt_ids`, e o modelo recebe o erro como erro. Um `isError` do próprio MCP (argumentos inválidos, exceção) é tratado do mesmo jeito.
+- **Claims -> `VerifyItem`.** O `verify_answer` devolve `{"result": {"claims", "all_verified"}}`. Cada claim vira um `VerifyItem` do evento `verification` (a seção 2 não muda): `value` ← `amount`, `currency` ← `unit`, `metric` ← `claim.metric` ou `null`, `status` e `receipt_id` iguais. O `reason` é `claim.reason` (se for um dos três valores da seção 2); sem ele, um item `unverified` com `receipt_id` nulo vira `no_receipt`, e os demais `unverified` viram `value_mismatch`. Item `verified` tem `reason: null`.
+- **`metric` é opcional em todo lugar.** Ele ainda não está no contrato do Eduardo (a semântica obligated/outlay e empenhado/liquidado/pago está pendente). Se vier (parâmetro das tools, campo dos values e das claims, `reason: "metric_mismatch"`), o agente usa; se não vier, funciona sem. Nesse caso o prompt manda o agente dizer a métrica pelo nome do campo (`obligated_amount` → "obligated") e o tipo de ano pelo `period` (`"FY2025"` = ano fiscal; `"2025"` = ano civil).
+- **MCP fake** (`agent/dev/fake_server.py`): implementa o contrato oficial **mais** a extensão `metric` (padrão `obligated` nos EUA e `pago` no Brasil). O schema do recibo ainda não aceita `metric` nos values; por isso o fake guarda a métrica de cada recibo à parte e a põe nos resultados das tools e nas claims.
 
 ## 4. Variáveis de ambiente usadas pelo agente
 
 `GEMINI_API_KEY`, `GEMINI_MODEL`, `SPENDPROOF_MCP_URL`, `SPENDPROOF_PUBLIC_BASE_URL`, `SPENDPROOF_CORS_ORIGINS`, `SANDCOVERY_API_KEY` (B3) e `WELLKNOWN_API_KEY` (B6).
 
-O MCP fake (`agent/dev/fake_server.py`) sobe em `http://localhost:8001/mcp` e serve recibos fixos neste formato.
+O MCP fake (`agent/dev/fake_server.py`) sobe em `http://localhost:8001/mcp` e serve recibos fixos que validam contra `contracts/receipt.schema.json`.

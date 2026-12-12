@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import secrets
 from datetime import datetime, timezone
 from typing import Any, Protocol
@@ -17,13 +18,20 @@ from server.tools.sandcovery_client import SandboxClient, SandboxTimeoutError
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_TIMEOUT_SECONDS = 20
+DEFAULT_TIMEOUT_SECONDS = 10  # contracts/tools.md: 10 s
 DEFAULT_MAX_STDOUT_BYTES = 64 * 1024  # 64 KB
 DEFAULT_MAX_CODE_BYTES = 8 * 1024  # 8 KB
 
 SANDBOX_WORKDIR = "/tmp/spendproof"
 INPUTS_FILENAME = "inputs.json"
 SCRIPT_FILENAME = "script.py"
+RUNNER_FILENAME = "runner.py"
+
+# Units and metrics accepted in a value object (contracts/receipt.schema.json).
+VALID_UNITS = frozenset({"USD", "BRL", "percent", "BRL_per_USD"})
+# ``metric`` is not in the receipt schema yet (pending with the server owner). When the
+# code's value object carries one, it is validated and kept; otherwise it is simply absent.
+VALID_METRICS = frozenset({"obligated", "outlay", "empenhado", "liquidado", "pago"})
 _STDERR_SNIPPET_LIMIT = 1000
 
 
@@ -53,11 +61,11 @@ class ComputeExecutionError(ComputeError):
 
 
 class StdoutTooLargeError(ComputeError):
-    """Raised when stdout returned by the sandbox exceeds ``max_stdout_bytes``."""
+    """Raised when the output returned by the sandbox exceeds ``max_stdout_bytes``."""
 
 
 class ComputeOutputError(ComputeError):
-    """Raised when stdout is empty or not valid JSON."""
+    """Raised when the sandbox output is not the expected envelope or ``result`` breaks the contract."""
 
 
 class ReceiptStore(Protocol):
@@ -72,144 +80,72 @@ class ReceiptStore(Protocol):
         ...
 
 
+# Trusted wrapper that runs INSIDE the sandbox (never on the host). It gives the user's
+# script ``inputs``, captures the script's stdout and prints one JSON envelope with the
+# ``result`` the script assigned. User code never sees the host or its environment.
+RUNNER_SOURCE = """\
+import io, json, runpy, sys
+from contextlib import redirect_stdout
+
+with open("inputs.json", encoding="utf-8") as f:
+    inputs = json.load(f)
+captured = io.StringIO()
+with redirect_stdout(captured):
+    namespace = runpy.run_path("script.py", init_globals={"inputs": inputs}, run_name="__main__")
+if "result" not in namespace:
+    sys.stderr.write("script did not assign `result`\\n")
+    sys.exit(3)
+sys.stdout.write(json.dumps({"result": namespace["result"], "stdout": captured.getvalue()}))
+"""
+
+
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def _infer_unanimous_metadata(
-    loaded_receipts: list[dict[str, Any]],
-) -> tuple[str | None, str | None, dict[str, Any] | None]:
-    """Infer currency, metric, and period only when all input values agree unanimously.
-
-    Never mixes or silently substitutes metrics across input receipts.
-    """
-    all_values: list[dict[str, Any]] = []
-    for receipt in loaded_receipts:
-        raw_values = receipt.get("values")
-        if isinstance(raw_values, list):
-            for item in raw_values:
-                if isinstance(item, dict):
-                    all_values.append(item)
-
-    if not all_values:
-        return None, None, None
-
-    currencies = {v.get("currency") for v in all_values if v.get("currency") is not None}
-    metrics = {v.get("metric") for v in all_values if v.get("metric") is not None}
-    period_keys = {
-        json.dumps(v.get("period"), sort_keys=True)
-        for v in all_values
-        if v.get("period") is not None
-    }
-
-    inferred_currency = next(iter(currencies)) if len(currencies) == 1 and len(all_values) == sum(
-        1 for v in all_values if v.get("currency") is not None
-    ) else None
-    inferred_metric = next(iter(metrics)) if len(metrics) == 1 and len(all_values) == sum(
-        1 for v in all_values if v.get("metric") is not None
-    ) else None
-    inferred_period = (
-        json.loads(next(iter(period_keys)))
-        if len(period_keys) == 1
-        and len(all_values) == sum(1 for v in all_values if v.get("period") is not None)
-        else None
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
     )
-    return inferred_currency, inferred_metric, inferred_period
 
 
-def _build_value_entry(
-    *,
-    label: str,
-    amount: int | float,
-    currency: str | None,
-    metric: str | None,
-    period: dict[str, Any] | None,
-) -> dict[str, Any]:
-    return {
-        "label": label,
-        "amount": float(amount),
-        "currency": currency,
-        "metric": metric,
-        "period": period,
-    }
+def _validate_values(result: Any) -> list[dict[str, Any]]:
+    """Validate ``result`` (one value object or a list of them) against the contract.
 
-
-def _extract_values(
-    result: Any,
-    loaded_receipts: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Extract SpendProof ``values`` entries from the parsed JSON stdout result.
-
-    Supported JSON result shapes:
-    - Bare number (``123.45``): single value with label ``"result"``.
-    - SpendProof value object (``{"label": ..., "amount": 123.45, ...}``): preserved
-      with explicit metadata, falling back to unanimous input metadata when omitted.
-    - Object with ``"values"`` list: extracts each entry from ``result["values"]``.
-    - Object mapping labels to numbers or value dicts (``{"total": 123.45}``): one
-      entry per numeric/value key.
-    - List of SpendProof value dicts or numbers: one entry per element.
+    Each value object needs ``label`` (non-empty str), ``amount`` (finite number), ``unit``
+    (one of ``VALID_UNITS``) and ``period`` (non-empty str). An optional ``metric`` is kept
+    when valid. Nothing is inferred or filled in: the receipt only states what the code stated.
     """
-    inferred_currency, inferred_metric, inferred_period = _infer_unanimous_metadata(loaded_receipts)
-
-    def normalize_dict(item: dict[str, Any], default_label: str) -> dict[str, Any]:
-        return _build_value_entry(
-            label=str(item.get("label") or default_label),
-            amount=item["amount"],
-            currency=item["currency"] if "currency" in item else inferred_currency,
-            metric=item["metric"] if "metric" in item else inferred_metric,
-            period=item["period"] if "period" in item else inferred_period,
-        )
-
-    if _is_number(result):
-        return [
-            _build_value_entry(
-                label="result",
-                amount=result,
-                currency=inferred_currency,
-                metric=inferred_metric,
-                period=inferred_period,
+    items = result if isinstance(result, list) else [result]
+    if not items:
+        raise ComputeOutputError("`result` must be a value object or a non-empty list of them.")
+    values: list[dict[str, Any]] = []
+    for idx, item in enumerate(items):
+        where = f"result[{idx}]" if isinstance(result, list) else "result"
+        if not isinstance(item, dict):
+            raise ComputeOutputError(
+                f"{where} must be a value object {{label, amount, unit, period}}, got {type(item).__name__}."
             )
-        ]
+        label, amount, unit, period = (item.get(k) for k in ("label", "amount", "unit", "period"))
+        if not isinstance(label, str) or not label:
+            raise ComputeOutputError(f"{where}.label must be a non-empty string.")
+        if not _is_number(amount):
+            raise ComputeOutputError(f"{where}.amount must be a finite number.")
+        if unit not in VALID_UNITS:
+            raise ComputeOutputError(f"{where}.unit must be one of {sorted(VALID_UNITS)}.")
+        if not isinstance(period, str) or not period:
+            raise ComputeOutputError(f"{where}.period must be a non-empty string (e.g. 'FY2025').")
+        value: dict[str, Any] = {"label": label, "amount": float(amount), "unit": unit, "period": period}
+        if "metric" in item and item["metric"] is not None:
+            if item["metric"] not in VALID_METRICS:
+                raise ComputeOutputError(f"{where}.metric must be one of {sorted(VALID_METRICS)}.")
+            value["metric"] = item["metric"]
+        values.append(value)
+    return values
 
-    if isinstance(result, dict):
-        if isinstance(result.get("values"), list):
-            return _extract_values(result["values"], loaded_receipts)
-        if "amount" in result and _is_number(result["amount"]):
-            return [normalize_dict(result, "result")]
-        extracted: list[dict[str, Any]] = []
-        for key, val in result.items():
-            if _is_number(val):
-                extracted.append(
-                    _build_value_entry(
-                        label=str(key),
-                        amount=val,
-                        currency=inferred_currency,
-                        metric=inferred_metric,
-                        period=inferred_period,
-                    )
-                )
-            elif isinstance(val, dict) and "amount" in val and _is_number(val["amount"]):
-                extracted.append(normalize_dict(val, str(key)))
-        return extracted
 
-    if isinstance(result, list):
-        extracted = []
-        for idx, item in enumerate(result):
-            if isinstance(item, dict) and "amount" in item and _is_number(item["amount"]):
-                extracted.append(normalize_dict(item, f"result_{idx}"))
-            elif _is_number(item):
-                extracted.append(
-                    _build_value_entry(
-                        label=f"result_{idx}",
-                        amount=item,
-                        currency=inferred_currency,
-                        metric=inferred_metric,
-                        period=inferred_period,
-                    )
-                )
-        return extracted
-
-    return []
+def _canonical_sha256(obj: Any) -> str:
+    """SHA-256 of the canonical JSON (rule 7 of contracts/tools.md)."""
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 async def compute(
@@ -224,37 +160,38 @@ async def compute(
 ) -> dict[str, Any]:
     """Execute untrusted Python code over receipt values in an isolated Sandcovery sandbox.
 
-    Input contract:
-    - Each ID in ``receipt_ids`` is resolved via ``receipts.get(id)``. If any ID is
-      missing, ``UnknownReceiptError`` is raised before any sandbox is created.
-    - The input values are uploaded into the sandbox working directory as
-      ``inputs.json`` with the shape ``{receipt_id: values}``.
+    Contract: ``contracts/tools.md`` (``compute``).
 
-    Output contract (stdout MUST be valid JSON):
-    - The Python snippet reads ``inputs.json`` and prints **valid JSON** to stdout
-      (for example ``print(json.dumps({"total": total}))`` or a bare number/list of
-      SpendProof value objects). Non-JSON or empty stdout raises ``ComputeOutputError``.
-    - ``derived.stdout_sha256`` is the SHA-256 hex digest of the exact raw UTF-8
-      ``stdout`` string returned in the response.
+    Input contract:
+    - Each ID in ``receipt_ids`` (at least one) is resolved via ``receipts.get(id)``. If any
+      ID is missing, ``UnknownReceiptError`` is raised before any sandbox is created.
+    - The code runs with ``inputs: dict[str, list[dict]]`` (receipt id -> its ``values``)
+      and must assign ``result``: one value object or a list of them, each
+      ``{"label", "amount", "unit", "period"}`` (``period`` is a string such as ``"FY2025"``).
+      A missing ``result`` or an invalid value object raises ``ComputeOutputError``.
+    - ``print`` output is captured and returned as ``stdout``.
 
     Security guarantees:
-    - Code is never executed locally; only through ``sandbox``.
+    - Code is never executed locally; only through ``sandbox`` (the trusted wrapper
+      ``RUNNER_SOURCE`` also runs inside the sandbox).
     - Host environment variables are never forwarded to the sandbox.
     - Outbound network access is disabled (``deny_network=True``).
-    - Code size is bounded by ``max_code_bytes`` (default 8 KB), stdout by
+    - Code size is bounded by ``max_code_bytes`` (default 8 KB), output by
       ``max_stdout_bytes`` (default 64 KB), and execution by ``timeout_seconds``
-      (default 20 s).
+      (default 10 s).
     - The sandbox is always destroyed in a ``finally`` block, even on error.
     - The ``derived`` receipt is persisted via ``receipts.save(receipt)`` only after
       sandbox execution and output validation succeed.
 
     Returns:
-        ``{"result": <parsed JSON>, "stdout": <raw stdout>, "receipt_ids": [<new_id>]}``
+        ``{"result": {"values": [...], "stdout": str}, "receipt_ids": [<derived id>]}``
     """
     if sandbox is None:
         raise ComputeError("A SandboxClient instance is required; local execution is forbidden.")
     if not isinstance(code, str) or not code.strip():
         raise ComputeError("code must be a non-empty Python string.")
+    if not receipt_ids:
+        raise ComputeError("receipt_ids must have at least one receipt id.")
     if timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be positive.")
     if max_stdout_bytes <= 0:
@@ -268,15 +205,14 @@ async def compute(
             f"Code size ({len(code_bytes)} bytes) exceeds limit of {max_code_bytes} bytes."
         )
 
+    input_ids = list(dict.fromkeys(receipt_ids))
     missing_ids: list[str] = []
-    loaded_receipts: list[dict[str, Any]] = []
     inputs_payload: dict[str, Any] = {}
-    for rid in receipt_ids:
+    for rid in input_ids:
         receipt = receipts.get(rid)
         if receipt is None:
             missing_ids.append(rid)
         else:
-            loaded_receipts.append(receipt)
             inputs_payload[rid] = receipt.get("values", [])
 
     if missing_ids:
@@ -299,9 +235,14 @@ async def compute(
             f"{SANDBOX_WORKDIR}/{SCRIPT_FILENAME}",
             code_bytes,
         )
+        await sandbox.write_file(
+            sandbox_id,
+            f"{SANDBOX_WORKDIR}/{RUNNER_FILENAME}",
+            RUNNER_SOURCE.encode("utf-8"),
+        )
         exec_result = await sandbox.exec(
             sandbox_id,
-            f"python3 {SCRIPT_FILENAME}",
+            f"python3 {RUNNER_FILENAME}",
             cwd=SANDBOX_WORKDIR,
             timeout_seconds=timeout_seconds,
         )
@@ -329,46 +270,57 @@ async def compute(
             stderr=exec_result.stderr,
         )
 
-    stdout = exec_result.stdout
+    raw_output = exec_result.stdout
+    if len(raw_output.encode("utf-8")) > max_stdout_bytes:
+        raise StdoutTooLargeError(
+            f"Sandbox stdout ({len(raw_output.encode('utf-8'))} bytes) exceeds limit of {max_stdout_bytes} bytes."
+        )
+
+    if not raw_output.strip():
+        raise ComputeOutputError("Sandbox produced empty output; expected the runner's JSON envelope.")
+
+    try:
+        envelope = json.loads(raw_output)
+    except json.JSONDecodeError as exc:
+        raise ComputeOutputError(
+            "Sandbox output is not the runner's JSON envelope (did the code write to the "
+            f"real stdout or exit early?): {exc.msg}"
+        ) from exc
+    if not isinstance(envelope, dict) or "result" not in envelope or not isinstance(envelope.get("stdout"), str):
+        raise ComputeOutputError("Sandbox output is not the runner's JSON envelope; assign `result` in the code.")
+
+    values = _validate_values(envelope["result"])
+    stdout = envelope["stdout"]
     stdout_bytes = stdout.encode("utf-8")
     if len(stdout_bytes) > max_stdout_bytes:
         raise StdoutTooLargeError(
-            f"Sandbox stdout ({len(stdout_bytes)} bytes) exceeds limit of {max_stdout_bytes} bytes."
+            f"Code stdout ({len(stdout_bytes)} bytes) exceeds limit of {max_stdout_bytes} bytes."
         )
 
-    stripped = stdout.strip()
-    if not stripped:
-        raise ComputeOutputError("Sandbox produced empty stdout; expected valid JSON.")
-
-    try:
-        result = json.loads(stripped)
-    except json.JSONDecodeError as exc:
-        raise ComputeOutputError(
-            f"Sandbox stdout must be valid JSON: {exc.msg}"
-        ) from exc
-
-    stdout_sha256 = hashlib.sha256(stdout_bytes).hexdigest()
+    result_obj = {"values": values, "stdout": stdout}
     new_receipt_id = f"rcpt_{secrets.token_hex(4)}"
     retrieved_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    values = _extract_values(result, loaded_receipts)
 
     derived_receipt: dict[str, Any] = {
         "id": new_receipt_id,
         "kind": "derived",
         "source": "sandcovery",
+        "method": "COMPUTE",
+        "endpoint": "compute",
+        "params": {"receipt_ids": input_ids},
+        "request_url": None,
+        "public_url": None,
         "retrieved_at": retrieved_at,
+        "response_sha256": _canonical_sha256(result_obj),
+        "excerpt": {"values": values},
         "values": values,
         "derived": {
-            "inputs": list(receipt_ids),
+            "inputs": input_ids,
             "code": code,
-            "stdout_sha256": stdout_sha256,
+            "stdout_sha256": hashlib.sha256(stdout_bytes).hexdigest(),
         },
     }
 
     receipts.save(derived_receipt)
 
-    return {
-        "result": result,
-        "stdout": stdout,
-        "receipt_ids": [new_receipt_id],
-    }
+    return {"result": result_obj, "receipt_ids": [new_receipt_id]}

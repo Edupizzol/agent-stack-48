@@ -1,32 +1,35 @@
 {
-  "_comment": "DADOS FICTÍCIOS para desenvolvimento do agente sem o servidor MCP real. Os valores não vêm das fontes oficiais. O formato dos recibos segue a seção 3 de contracts/agent-api.md (provisório).",
-  "sources": {
-    "usaspending": ["obligated", "outlay"],
-    "portal_transparencia": ["empenhado", "liquidado", "pago"],
-    "bcb_ptax": []
+  "_comment": "DADOS FICTÍCIOS para desenvolver o agente sem o servidor MCP real. Os valores não vêm das fontes oficiais. Os recibos seguem contracts/receipt.schema.json (oficial, do Eduardo) e são validados em tests/test_agent_fake_server.py. O schema ainda não tem `metric` nos values: a métrica de cada recibo fica no `index` e o fake a injeta nos resultados das tools e nas claims do verify_answer.",
+  "countries": {
+    "US": {"unit": "USD", "period_prefix": "FY", "metrics": ["obligated", "outlay"], "default_metric": "obligated"},
+    "BR": {"unit": "BRL", "period_prefix": "", "metrics": ["empenhado", "liquidado", "pago"], "default_metric": "pago"}
   },
   "agencies": [
     {
       "key": "nasa",
-      "source": "usaspending",
+      "country": "US",
+      "name": "National Aeronautics and Space Administration",
+      "code": "080",
       "aliases": ["nasa", "national aeronautics and space administration"]
     },
     {
       "key": "ministerio_da_saude",
-      "source": "portal_transparencia",
-      "aliases": ["ministério da saúde", "ministerio da saude", "ms", "saúde", "saude", "ministry of health"]
+      "country": "BR",
+      "name": "Ministério da Saúde",
+      "code": "36000",
+      "aliases": ["ministério da saúde", "ministerio da saude", "ms", "saúde", "saude", "ministry of health", "36000"]
     }
   ],
   "index": [
-    {"tool": "agency_total", "agency": "nasa", "metric": "obligated", "period": {"type": "fiscal_year", "value": 2025}, "receipt": "rcpt_a1b2c3d4"},
-    {"tool": "agency_total", "agency": "nasa", "metric": "outlay", "period": {"type": "fiscal_year", "value": 2025}, "receipt": "rcpt_b2c3d4e5"},
-    {"tool": "agency_total", "agency": "ministerio_da_saude", "metric": "empenhado", "period": {"type": "calendar_year", "value": 2025}, "receipt": "rcpt_c3d4e5f6"},
-    {"tool": "agency_total", "agency": "ministerio_da_saude", "metric": "pago", "period": {"type": "calendar_year", "value": 2025}, "receipt": "rcpt_d4e5f6a7"},
-    {"tool": "top_recipients", "agency": "nasa", "metric": "obligated", "period": {"type": "fiscal_year", "value": 2025}, "receipt": "rcpt_e5f6a7b8"}
+    {"tool": "agency_summary", "agency": "nasa", "fiscal_year": 2025, "metric": "obligated", "receipt": "rcpt_a1b2c3d4"},
+    {"tool": "agency_summary", "agency": "nasa", "fiscal_year": 2025, "metric": "outlay", "receipt": "rcpt_b2c3d4e5"},
+    {"tool": "agency_summary", "agency": "ministerio_da_saude", "fiscal_year": 2025, "metric": "empenhado", "receipt": "rcpt_c3d4e5f6"},
+    {"tool": "agency_summary", "agency": "ministerio_da_saude", "fiscal_year": 2025, "metric": "pago", "receipt": "rcpt_d4e5f6a7"},
+    {"tool": "agency_summary", "agency": "ministerio_da_saude", "fiscal_year": 2025, "metric": "liquidado", "receipt": "rcpt_e6f7a8b9"},
+    {"tool": "top_recipients", "agency": "nasa", "fiscal_year": 2025, "metric": "obligated", "receipt": "rcpt_e5f6a7b8"},
+    {"tool": "search_spending", "agency": "nasa", "fiscal_year": 2025, "metric": "obligated", "receipt": "rcpt_a7b8c9d0"}
   ],
   "fx": {
-    "pair": "USD/BRL",
-    "rate": 5.4,
     "receipt": "rcpt_f6a7b8c9"
   },
   "receipts": [
@@ -42,9 +45,8 @@
       "retrieved_at": "2026-12-12T20:00:00Z",
       "excerpt": {"name": "National Aeronautics and Space Administration", "total_obligations": 25384000000.0},
       "values": [
-        {"label": "NASA total obligations", "amount": 25384000000.0, "currency": "USD", "metric": "obligated", "period": {"type": "fiscal_year", "value": 2025}}
-      ],
-      "derived": null
+        {"label": "NASA total obligations", "amount": 25384000000.0, "unit": "USD", "period": "FY2025"}
+      ]
     },
     {
       "id": "rcpt_b2c3d4e5",
@@ -58,9 +60,8 @@
       "retrieved_at": "2026-12-12T20:00:03Z",
       "excerpt": {"name": "National Aeronautics and Space Administration", "total_outlays": 24050000000.0},
       "values": [
-        {"label": "NASA total outlays", "amount": 24050000000.0, "currency": "USD", "metric": "outlay", "period": {"type": "fiscal_year", "value": 2025}}
-      ],
-      "derived": null
+        {"label": "NASA total outlays", "amount": 24050000000.0, "unit": "USD", "period": "FY2025"}
+      ]
     },
     {
       "id": "rcpt_c3d4e5f6",
@@ -68,15 +69,14 @@
       "source": "portal_transparencia",
       "method": "GET",
       "endpoint": "/api-de-dados/despesas/por-orgao",
-      "params": {"ano": 2025, "orgao": "36000"},
-      "request_url": "https://api.portaldatransparencia.gov.br/api-de-dados/despesas/por-orgao?ano=2025&orgao=36000",
+      "params": {"ano": 2025, "orgaoSuperior": "36000"},
+      "request_url": "https://api.portaldatransparencia.gov.br/api-de-dados/despesas/por-orgao?ano=2025&orgaoSuperior=36000",
       "public_url": "https://portaldatransparencia.gov.br/orgaos/36000?ano=2025",
       "retrieved_at": "2026-12-12T20:00:05Z",
       "excerpt": {"orgao": "Ministério da Saúde", "ano": 2025, "empenhado": 245312000000.0},
       "values": [
-        {"label": "Ministério da Saúde, despesas empenhadas", "amount": 245312000000.0, "currency": "BRL", "metric": "empenhado", "period": {"type": "calendar_year", "value": 2025}}
-      ],
-      "derived": null
+        {"label": "Ministério da Saúde, despesas empenhadas", "amount": 245312000000.0, "unit": "BRL", "period": "2025"}
+      ]
     },
     {
       "id": "rcpt_d4e5f6a7",
@@ -84,15 +84,29 @@
       "source": "portal_transparencia",
       "method": "GET",
       "endpoint": "/api-de-dados/despesas/por-orgao",
-      "params": {"ano": 2025, "orgao": "36000"},
-      "request_url": "https://api.portaldatransparencia.gov.br/api-de-dados/despesas/por-orgao?ano=2025&orgao=36000",
+      "params": {"ano": 2025, "orgaoSuperior": "36000"},
+      "request_url": "https://api.portaldatransparencia.gov.br/api-de-dados/despesas/por-orgao?ano=2025&orgaoSuperior=36000",
       "public_url": "https://portaldatransparencia.gov.br/orgaos/36000?ano=2025",
       "retrieved_at": "2026-12-12T20:00:06Z",
       "excerpt": {"orgao": "Ministério da Saúde", "ano": 2025, "pago": 198740000000.0},
       "values": [
-        {"label": "Ministério da Saúde, despesas pagas", "amount": 198740000000.0, "currency": "BRL", "metric": "pago", "period": {"type": "calendar_year", "value": 2025}}
-      ],
-      "derived": null
+        {"label": "Ministério da Saúde, despesas pagas", "amount": 198740000000.0, "unit": "BRL", "period": "2025"}
+      ]
+    },
+    {
+      "id": "rcpt_e6f7a8b9",
+      "kind": "source",
+      "source": "portal_transparencia",
+      "method": "GET",
+      "endpoint": "/api-de-dados/despesas/por-orgao",
+      "params": {"ano": 2025, "orgaoSuperior": "36000"},
+      "request_url": "https://api.portaldatransparencia.gov.br/api-de-dados/despesas/por-orgao?ano=2025&orgaoSuperior=36000",
+      "public_url": "https://portaldatransparencia.gov.br/orgaos/36000?ano=2025",
+      "retrieved_at": "2026-12-12T20:00:07Z",
+      "excerpt": {"orgao": "Ministério da Saúde", "ano": 2025, "liquidado": 205100000000.0},
+      "values": [
+        {"label": "Ministério da Saúde, despesas liquidadas", "amount": 205100000000.0, "unit": "BRL", "period": "2025"}
+      ]
     },
     {
       "id": "rcpt_e5f6a7b8",
@@ -106,11 +120,35 @@
       "retrieved_at": "2026-12-12T20:00:08Z",
       "excerpt": {"results": [{"name": "Recipient A (fixture)", "amount": 3100000000.0}, {"name": "Recipient B (fixture)", "amount": 2200000000.0}, {"name": "Recipient C (fixture)", "amount": 1500000000.0}]},
       "values": [
-        {"label": "Recipient A (fixture)", "amount": 3100000000.0, "currency": "USD", "metric": "obligated", "period": {"type": "fiscal_year", "value": 2025}},
-        {"label": "Recipient B (fixture)", "amount": 2200000000.0, "currency": "USD", "metric": "obligated", "period": {"type": "fiscal_year", "value": 2025}},
-        {"label": "Recipient C (fixture)", "amount": 1500000000.0, "currency": "USD", "metric": "obligated", "period": {"type": "fiscal_year", "value": 2025}}
-      ],
-      "derived": null
+        {"label": "Recipient A (fixture)", "amount": 3100000000.0, "unit": "USD", "period": "FY2025"},
+        {"label": "Recipient B (fixture)", "amount": 2200000000.0, "unit": "USD", "period": "FY2025"},
+        {"label": "Recipient C (fixture)", "amount": 1500000000.0, "unit": "USD", "period": "FY2025"}
+      ]
+    },
+    {
+      "id": "rcpt_a7b8c9d0",
+      "kind": "source",
+      "source": "usaspending",
+      "method": "POST",
+      "endpoint": "/api/v2/search/spending_by_award/",
+      "params": {"filters": {"keywords": ["NASA"], "agencies": [{"type": "awarding", "tier": "toptier", "name": "National Aeronautics and Space Administration"}]}, "limit": 3},
+      "request_url": "https://api.usaspending.gov/api/v2/search/spending_by_award/",
+      "public_url": "https://www.usaspending.gov/search",
+      "retrieved_at": "2026-12-12T20:00:09Z",
+      "excerpt": {
+        "total": 25384000000.0,
+        "items": [
+          {"id": "AWD-0001", "recipient": "Recipient A (fixture)", "amount": 3100000000.0, "description": "Contrato fictício A", "url": null},
+          {"id": "AWD-0002", "recipient": "Recipient B (fixture)", "amount": 2200000000.0, "description": "Contrato fictício B", "url": null},
+          {"id": "AWD-0003", "recipient": "Recipient C (fixture)", "amount": 1500000000.0, "description": "Contrato fictício C", "url": null}
+        ]
+      },
+      "values": [
+        {"label": "Total, search 'NASA'", "amount": 25384000000.0, "unit": "USD", "period": "FY2025"},
+        {"label": "Recipient A (fixture)", "amount": 3100000000.0, "unit": "USD", "period": "FY2025"},
+        {"label": "Recipient B (fixture)", "amount": 2200000000.0, "unit": "USD", "period": "FY2025"},
+        {"label": "Recipient C (fixture)", "amount": 1500000000.0, "unit": "USD", "period": "FY2025"}
+      ]
     },
     {
       "id": "rcpt_f6a7b8c9",
@@ -124,9 +162,8 @@
       "retrieved_at": "2026-12-12T20:00:10Z",
       "excerpt": {"cotacaoVenda": 5.4},
       "values": [
-        {"label": "PTAX USD/BRL (venda)", "amount": 5.4, "currency": "BRL", "metric": null, "period": null}
-      ],
-      "derived": null
+        {"label": "PTAX USD/BRL (venda)", "amount": 5.4, "unit": "BRL_per_USD", "period": "2025"}
+      ]
     }
   ]
 }

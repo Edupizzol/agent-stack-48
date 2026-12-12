@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from google.genai import types
@@ -61,8 +62,33 @@ def mcp_tools_to_declarations(
 
 
 # ---------------------------------------------------------------------------
-# Resultado de tool
+# Resultado de tool (contrato oficial: contracts/tools.md)
 # ---------------------------------------------------------------------------
+#
+# Sucesso: {"result": {...}, "receipt_ids": [...]}
+# Erro:    {"error": {"code": "...", "message": "..."}}
+#
+# O servidor pode devolver o erro como resultado normal ou com ``isError``;
+# os dois caminhos acabam em ``ToolOutput(ok=False)``.
+
+VERIFY_REASONS = frozenset({"no_receipt", "value_mismatch", "metric_mismatch"})
+
+
+@dataclass
+class ToolOutput:
+    """Resultado de uma tool já desembrulhado."""
+
+    ok: bool
+    data: Any  # sucesso: o conteúdo de ``result``; erro: {"code", "message"}
+    receipt_ids: list[str]
+    payload: Any  # o que o servidor devolveu, sem mexer (é isso que o modelo lê)
+
+    @property
+    def error_text(self) -> str:
+        """``<code>: <message>`` de um erro."""
+        if isinstance(self.data, dict):
+            return f"{self.data.get('code', 'error')}: {self.data.get('message', '')}".rstrip(": ")
+        return str(self.data)
 
 
 def result_text(result: Any) -> str:
@@ -84,42 +110,141 @@ def result_payload(result: Any) -> Any:
         return text
 
 
+def _error_object(payload: Any) -> dict[str, Any] | None:
+    if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+        err = payload["error"]
+        return {"code": str(err.get("code") or "error"), "message": str(err.get("message") or "")}
+    return None
+
+
 def extract_receipt_ids(result: Any) -> list[str]:
-    """Campo ``receipt_ids`` do JSON; sem ele, regex ``rcpt_[0-9a-f]{8}`` no resultado inteiro."""
+    """``receipt_ids`` do nível de cima do JSON.
+
+    Só se o campo não existir (servidor fora do contrato) cai no regex
+    ``rcpt_[0-9a-f]{8}`` sobre o resultado inteiro.
+    """
     payload = result_payload(result) if hasattr(result, "content") else result
-    ids: list[str] = []
     if isinstance(payload, dict) and isinstance(payload.get("receipt_ids"), list):
-        ids = [i for i in payload["receipt_ids"] if isinstance(i, str)]
-    if not ids:
-        blob = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, default=str)
-        ids = RECEIPT_RE.findall(blob)
-    return list(dict.fromkeys(ids))
+        return list(dict.fromkeys(i for i in payload["receipt_ids"] if isinstance(i, str)))
+    blob = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, default=str)
+    return list(dict.fromkeys(RECEIPT_RE.findall(blob)))
+
+
+def parse_result(result: Any) -> ToolOutput:
+    """Desembrulha o ``CallToolResult``: ``result``/``receipt_ids`` ou ``error``."""
+    payload = result_payload(result)
+    err = _error_object(payload)
+    if err is not None:
+        return ToolOutput(ok=False, data=err, receipt_ids=[], payload=payload)
+    if bool(getattr(result, "isError", False)):  # erro do próprio MCP (args inválidos, exceção...)
+        message = (payload if isinstance(payload, str) else result_text(result)) or "tool error"
+        err = {"code": "tool_error", "message": message}
+        return ToolOutput(ok=False, data=err, receipt_ids=[], payload={"error": err})
+    if isinstance(payload, dict) and "result" in payload:
+        return ToolOutput(ok=True, data=payload["result"], receipt_ids=extract_receipt_ids(payload), payload=payload)
+    # Fora do contrato (sem "result"): usa o corpo todo, sem quebrar.
+    return ToolOutput(ok=True, data=payload, receipt_ids=extract_receipt_ids(result), payload=payload)
 
 
 def is_error(result: Any) -> bool:
-    return bool(getattr(result, "isError", False))
+    return not parse_result(result).ok
+
+
+# ---------------------------------------------------------------------------
+# verify_answer: claims (contrato) -> VerifyItem (seção 2 de agent-api.md)
+# ---------------------------------------------------------------------------
+
+
+def claim_to_item(claim: dict[str, Any]) -> dict[str, Any]:
+    """Mapeia uma ``claim`` do ``verify_answer`` para o ``VerifyItem`` do evento ``verification``.
+
+    ``metric`` e ``reason`` são opcionais na claim. Sem ``reason``, um item não
+    verificado e sem recibo vira ``no_receipt``; os outros viram ``value_mismatch``.
+    """
+    status = "verified" if claim.get("status") == "verified" else "unverified"
+    receipt_id = claim.get("receipt_id")
+    reason: str | None = None
+    if status != "verified":
+        given = claim.get("reason")
+        if given in VERIFY_REASONS:
+            reason = given
+        else:
+            reason = "no_receipt" if receipt_id is None else "value_mismatch"
+    return {
+        "text_span": claim.get("text_span"),
+        "value": claim.get("amount"),
+        "currency": claim.get("unit"),
+        "metric": claim.get("metric"),
+        "status": status,
+        "receipt_id": receipt_id,
+        "reason": reason,
+    }
+
+
+def claims_to_items(claims: list[Any]) -> list[dict[str, Any]]:
+    return [claim_to_item(c) for c in claims if isinstance(c, dict)]
+
+
+# ---------------------------------------------------------------------------
+# Resumo de uma linha (evento tool_result)
+# ---------------------------------------------------------------------------
+
+_METRIC_FIELD = re.compile(r"^(obligated|outlay|empenhado|liquidado|pago)_amount$")
+
+
+def _fmt_amount(amount: Any, unit: Any) -> str:
+    if isinstance(amount, (int, float)) and not isinstance(amount, bool):
+        return f"{amount:,.2f} {unit or ''}".rstrip()
+    return f"{amount} {unit or ''}".rstrip()
+
+
+def _fmt_value(v: dict[str, Any]) -> str:
+    extra = ", ".join(str(x) for x in (v.get("metric"), v.get("period")) if x)
+    return f"{v.get('label', '?')}: {_fmt_amount(v.get('amount'), v.get('unit'))}" + (f" ({extra})" if extra else "")
+
+
+def _describe(data: Any) -> str | None:
+    """Resumo conforme o formato do ``result`` de cada tool; ``None`` se não reconhecer."""
+    if not isinstance(data, dict):
+        return None
+    if isinstance(data.get("receipt"), dict):  # get_receipt
+        return _describe({"values": data["receipt"].get("values")})
+    if isinstance(data.get("claims"), list):  # verify_answer
+        n_ok = sum(1 for c in data["claims"] if isinstance(c, dict) and c.get("status") == "verified")
+        return f"{n_ok}/{len(data['claims'])} números verificados"
+    values = data.get("values")
+    if isinstance(values, list) and values:  # compute
+        parts = [_fmt_value(v) for v in values[:3] if isinstance(v, dict) and "amount" in v]
+        if parts:
+            return "; ".join(parts) + (f" (+{len(values) - 3})" if len(values) > 3 else "")
+    meta = ", ".join(str(x) for x in (data.get("metric"), data.get("period")) if x)
+    suffix = f" ({meta})" if meta else ""
+    for key, val in data.items():  # agency_summary: <metrica>_amount
+        m = _METRIC_FIELD.match(key)
+        if m and isinstance(val, (int, float)):
+            metric = data.get("metric") or m.group(1)
+            who = data.get("agency_name") or "?"
+            return f"{who}: {_fmt_amount(val, data.get('unit'))} ({metric}, {data.get('period')})"
+    if "total_amount" in data:  # search_spending
+        n = len(data.get("items") or [])
+        return f"total: {_fmt_amount(data['total_amount'], data.get('unit'))}{suffix}, {n} itens"
+    if isinstance(data.get("recipients"), list) and data["recipients"]:  # top_recipients
+        top = [f"{r.get('name', '?')}: {_fmt_amount(r.get('amount'), data.get('unit'))}" for r in data["recipients"][:3]]
+        return "; ".join(top) + (f" (+{len(data['recipients']) - 3})" if len(data["recipients"]) > 3 else "") + suffix
+    if "amount" in data and "rate" in data:  # convert_currency
+        return f"{_fmt_amount(data['amount'], data.get('unit'))} (câmbio {data['rate']}, {data.get('rate_period')})"
+    return None
+
+
+def summarize_output(out: ToolOutput, limit: int = 200) -> str:
+    if not out.ok:
+        return f"erro: {out.error_text}"[:limit]
+    text = _describe(out.data)
+    if text is None:
+        text = out.data if isinstance(out.data, str) else json.dumps(out.data, ensure_ascii=False, default=str)
+    return text[:limit]
 
 
 def summarize(result: Any, limit: int = 200) -> str:
     """Resumo de uma linha, para o evento ``tool_result``."""
-    payload = result_payload(result)
-    if is_error(result):
-        return f"erro: {payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)}"[:limit]
-    if isinstance(payload, dict):
-        if payload.get("note") and not payload.get("values"):
-            return str(payload["note"])[:limit]
-        values = payload.get("values")
-        if isinstance(values, list) and values:
-            parts = []
-            for v in values[:3]:
-                if isinstance(v, dict) and "amount" in v:
-                    per = v.get("period") or {}
-                    parts.append(
-                        f"{v.get('label', '?')}: {v['amount']:,.2f} {v.get('currency', '')} "
-                        f"({v.get('metric')}, {per.get('type')} {per.get('value')})"
-                    )
-            if parts:
-                extra = f" (+{len(values) - 3})" if len(values) > 3 else ""
-                return ("; ".join(parts) + extra)[:limit]
-    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, default=str)
-    return text[:limit]
+    return summarize_output(parse_result(result), limit)

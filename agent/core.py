@@ -18,12 +18,10 @@ from agent import prompts
 from agent.llm import LLM, FunctionResponse, Message
 from agent.tools_bridge import (
     RECEIPT_RE,
-    extract_receipt_ids,
-    is_error,
+    claims_to_items,
     mcp_tools_to_declarations,
-    result_payload,
-    result_text,
-    summarize,
+    parse_result,
+    summarize_output,
 )
 
 VERIFY_TOOL = prompts.VERIFY_TOOL
@@ -146,7 +144,7 @@ class _State:
 
 @dataclass
 class _Outcome:
-    payload: Any
+    payload: Any  # o que o modelo lê: o JSON do servidor, ou {"code", "message"} num erro
     receipt_ids: list[str]
     summary: str
     failed: bool
@@ -160,14 +158,19 @@ async def _call(session: Any, name: str, args: dict[str, Any]) -> _Outcome:
     try:
         result = await session.call_tool(name, args)
     except Exception as exc:  # tool inexistente, args inválidos, queda de conexão...
-        msg = f"{type(exc).__name__}: {exc}"
-        return _Outcome(payload=msg, receipt_ids=[], summary=f"erro: {msg}"[:200], failed=True)
-    failed = is_error(result)
+        message = f"{type(exc).__name__}: {exc}"
+        return _Outcome(
+            payload={"code": "call_failed", "message": message},
+            receipt_ids=[],
+            summary=f"erro: {message}"[:200],
+            failed=True,
+        )
+    out = parse_result(result)  # desembrulha result/receipt_ids ou error (contracts/tools.md)
     return _Outcome(
-        payload=(result_text(result) or "tool error") if failed else result_payload(result),
-        receipt_ids=[] if failed else extract_receipt_ids(result),
-        summary=summarize(result),
-        failed=failed,
+        payload=out.data if not out.ok else out.payload,
+        receipt_ids=out.receipt_ids,
+        summary=summarize_output(out),
+        failed=not out.ok,
     )
 
 
@@ -217,13 +220,16 @@ async def _converse(state: _State) -> AsyncIterator[AgentEvent]:
 
 
 async def _verify(state: _State, text: str) -> dict[str, Any]:
-    result = await state.session.call_tool(VERIFY_TOOL, {"text": text, "receipt_ids": state.receipt_ids})
-    payload = result_payload(result)
-    if is_error(result) or not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
-        raise RuntimeError(f"verify_answer falhou: {result_text(result) or payload}")
-    items = payload["items"]
-    all_verified = all(i.get("status") == "verified" for i in items)
-    return {"all_verified": bool(payload.get("all_verified", all_verified)) and all_verified, "items": items}
+    """Chama ``verify_answer`` e converte as ``claims`` em ``VerifyItem`` (agent-api.md, seção 2)."""
+    raw = await state.session.call_tool(VERIFY_TOOL, {"text": text, "receipt_ids": state.receipt_ids})
+    out = parse_result(raw)
+    if not out.ok:
+        raise RuntimeError(f"verify_answer falhou: {out.error_text}")
+    if not isinstance(out.data, dict) or not isinstance(out.data.get("claims"), list):
+        raise RuntimeError(f"verify_answer falhou: resposta fora do contrato: {str(out.data)[:200]}")
+    items = claims_to_items(out.data["claims"])
+    all_verified = all(i["status"] == "verified" for i in items)
+    return {"all_verified": bool(out.data.get("all_verified", all_verified)) and all_verified, "items": items}
 
 
 def _cited_receipts(text: str) -> list[str]:
