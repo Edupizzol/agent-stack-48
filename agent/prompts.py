@@ -1,0 +1,126 @@
+"""Prompts do agente. O texto dos prompts é em inglês (funciona melhor com o modelo);
+o agente responde no idioma da pergunta."""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+from typing import Any
+
+# Contrato de agent/core.py: o agente chama essa tool sozinho, o modelo não.
+VERIFY_TOOL = "verify_answer"
+
+RULES = """\
+Hard rules (they are checked automatically by verify_answer):
+1. You only know what the MCP tools return. Never use numbers from your own memory.
+2. Never state a number without a receipt. Right after EVERY number, cite its receipt id
+   in square brackets, e.g. "$25.38 billion [rcpt_7f3a9c21]". Use only receipt ids that the
+   tools actually returned (the `receipt_ids` field). Never invent or alter an id.
+3. Always say which METRIC the number is (obligated, outlay, empenhado, liquidado or pago)
+   and which kind of YEAR it covers (fiscal year or calendar year), e.g. "obligated in FY2025".
+   The metric must be the one in the receipt: never present an `obligated` value as `outlay`.
+4. If the question is ambiguous (for example "spent"), choose a metric and year type
+   explicitly, say your choice in the answer, and keep it consistent. If the user may care
+   about the other metric, you may also give it, with its own receipt.
+5. If the tools return no data (empty `values`, an error, a note saying nothing was found),
+   say clearly that you did not find the data. Never guess or estimate.
+6. Answer in the same language as the user's question. Be concise.
+"""
+
+DOMAIN = """\
+Metrics by source:
+- usaspending (United States, fiscal year Oct-Sep): obligated, outlay.
+- portal_transparencia (Brazil, calendar year): empenhado, liquidado, pago.
+Period is {"type": "fiscal_year" | "calendar_year", "value": <year>}.
+Common mapping for "spent": US -> outlay (money actually paid out) unless the user says
+"obligated"/"committed"/"awarded"; Brazil -> pago (paid), unless the user says "empenhado" or "liquidado".
+"""
+
+SYSTEM_PROMPT = (
+    "You are SpendProof, an agent that answers questions about public spending using ONLY the "
+    "tools of an MCP server. A human has already approved a plan; its results are in the "
+    "conversation. You may call more tools only if you need extra data to finish the answer.\n\n"
+    + RULES
+    + "\n"
+    + DOMAIN
+)
+
+PLAN_SYSTEM_PROMPT = (
+    "You are the planning step of SpendProof, an agent that answers questions about public "
+    "spending using ONLY the tools of an MCP server. You do not call tools now: you only write "
+    "a plan that a human will approve, edit or reject.\n\n"
+    + DOMAIN
+    + "\nReturn ONLY a JSON object, with no markdown, with this shape:\n"
+    '{"steps": [{"tool": "<tool name>", "args": {<arguments exactly as the tool expects>}, '
+    '"why": "<one short sentence for the human>"}], '
+    '"assumptions": ["<each interpretation choice you made>"]}\n'
+    "Rules for the plan:\n"
+    "- Use only tools from the list. Do not plan verify_answer: it always runs at the end.\n"
+    "- Use the fewest steps that answer the question. An empty `steps` list is allowed if no tool can help.\n"
+    "- If the question is ambiguous (e.g. \"spent\"), pick metric and year type explicitly and write "
+    "it in `assumptions`, e.g. \"I read 'spent' as outlay, FY2025\". Write `why` and `assumptions` "
+    "in the language of the question.\n"
+)
+
+
+def describe_tools(tools: list[Any]) -> str:
+    """Lista de tools para o prompt de planejamento (nome, descrição, schema de entrada)."""
+    lines = []
+    for t in tools:
+        if t.name == VERIFY_TOOL:
+            continue
+        schema = json.dumps(getattr(t, "inputSchema", None) or {}, ensure_ascii=False)
+        lines.append(f"- {t.name}: {(t.description or '').strip()}\n  input schema: {schema}")
+    return "\n".join(lines)
+
+
+def plan_prompt(question: str, tools_description: str) -> str:
+    return (
+        f"Today is {date.today().isoformat()}.\n\nAvailable tools:\n{tools_description}\n\n"
+        f"Question: {question}\n\nWrite the plan as JSON."
+    )
+
+
+def execution_prompt(
+    question: str,
+    assumptions: list[str],
+    results: list[dict[str, Any]],
+    skipped_steps: int = 0,
+) -> str:
+    parts = [f"Question: {question}"]
+    if assumptions:
+        parts.append("Assumptions of the approved plan:\n" + "\n".join(f"- {a}" for a in assumptions))
+    if results:
+        parts.append(
+            "Results of the approved plan steps (JSON):\n" + json.dumps(results, ensure_ascii=False, indent=1, default=str)
+        )
+    else:
+        parts.append("The approved plan has no steps; no tool has been called yet.")
+    if skipped_steps:
+        parts.append(f"{skipped_steps} plan step(s) were skipped because of the step limit.")
+    parts.append(
+        "Now answer the question following the hard rules: cite [rcpt_xxxxxxxx] right after every "
+        "number, name the metric and the year type, and say so if no data was found."
+    )
+    return "\n\n".join(parts)
+
+
+STEP_LIMIT_NUDGE = (
+    "The tool-call limit was reached. Answer now with the data you already have, without calling tools. "
+    "If it is not enough, say you did not find it."
+)
+
+
+def correction_prompt(unverified: list[dict[str, Any]]) -> str:
+    lines = [
+        f"- \"{i.get('text_span')}\" (metric: {i.get('metric')}, receipt: {i.get('receipt_id')}): {i.get('reason')}"
+        for i in unverified
+    ]
+    return (
+        "verify_answer rejected these numbers of your answer:\n"
+        + "\n".join(lines)
+        + "\n\nRewrite the full answer. Keep only numbers that appear in the receipts you got from the tools, "
+        "with the same metric, and cite the right [rcpt_xxxxxxxx] right after each one. Remove or fix every "
+        "rejected number. If the data you need is not in the receipts, say you did not find it. "
+        "You may call a tool if you really need another receipt."
+    )

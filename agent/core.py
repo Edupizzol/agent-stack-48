@@ -1,0 +1,303 @@
+"""Núcleo do agente SpendProof. Implementa a seção 1 de contracts/agent-api.md.
+
+Fluxo: ``plan_question`` (sem tools) -> humano aprova/edita/rejeita ->
+``execute_plan`` (loop manual de tool calling, D1) -> ``verify_answer``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from agent import prompts
+from agent.llm import LLM, FunctionResponse, Message
+from agent.tools_bridge import (
+    RECEIPT_RE,
+    extract_receipt_ids,
+    is_error,
+    mcp_tools_to_declarations,
+    result_payload,
+    result_text,
+    summarize,
+)
+
+VERIFY_TOOL = prompts.VERIFY_TOOL
+
+
+@dataclass
+class PlanStep:
+    tool: str  # nome da tool MCP (ex.: "search_spending")
+    args: dict[str, Any]  # argumentos exatamente como vão para o MCP
+    why: str  # 1 frase, mostrada ao humano
+
+
+@dataclass
+class Plan:
+    run_id: str  # "run_" + 8 hex
+    question: str
+    steps: list[PlanStep]
+    assumptions: list[str]  # ex.: "Interpretei 'spent' como outlay (pago), FY2025"
+
+
+EventType = Literal[
+    "plan_approved", "tool_call", "tool_result",
+    "answer", "verification", "error", "done",
+]
+
+
+@dataclass
+class AgentEvent:
+    type: EventType
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+class PlanError(ValueError):
+    """O modelo devolveu um plano inválido."""
+
+
+# ---------------------------------------------------------------------------
+# Planejamento
+# ---------------------------------------------------------------------------
+
+
+def _parse_json_object(text: str) -> dict[str, Any]:
+    text = text.strip()
+    fenced = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.DOTALL)
+    if fenced:
+        text = fenced.group(1)
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise PlanError(f"O modelo não devolveu um JSON válido: {exc}") from exc
+    if not isinstance(data, dict):
+        raise PlanError("O plano deve ser um objeto JSON.")
+    return data
+
+
+def plan_from_dict(data: dict[str, Any], *, run_id: str, question: str, valid_tools: set[str] | None = None) -> Plan:
+    """Valida e monta um ``Plan`` a partir de um dict (resposta do modelo ou plano editado)."""
+    raw_steps = data.get("steps", [])
+    if not isinstance(raw_steps, list):
+        raise PlanError("'steps' deve ser uma lista.")
+    steps: list[PlanStep] = []
+    for i, raw in enumerate(raw_steps, start=1):
+        if not isinstance(raw, dict) or not isinstance(raw.get("tool"), str):
+            raise PlanError(f"Passo {i}: faltou 'tool'.")
+        args = raw.get("args") or {}
+        if not isinstance(args, dict):
+            raise PlanError(f"Passo {i}: 'args' deve ser um objeto.")
+        if valid_tools is not None and raw["tool"] not in valid_tools:
+            raise PlanError(f"Passo {i}: tool desconhecida '{raw['tool']}'.")
+        steps.append(PlanStep(tool=raw["tool"], args=args, why=str(raw.get("why", ""))))
+    assumptions = data.get("assumptions") or []
+    if not isinstance(assumptions, list):
+        raise PlanError("'assumptions' deve ser uma lista.")
+    return Plan(run_id=run_id, question=question, steps=steps, assumptions=[str(a) for a in assumptions])
+
+
+def plan_to_dict(plan: Plan) -> dict[str, Any]:
+    return {
+        "run_id": plan.run_id,
+        "question": plan.question,
+        "steps": [{"tool": s.tool, "args": s.args, "why": s.why} for s in plan.steps],
+        "assumptions": plan.assumptions,
+    }
+
+
+async def plan_question(question: str, *, session: Any, llm: LLM) -> Plan:
+    """Pede ao Gemini um plano estruturado (JSON). NÃO chama nenhuma tool MCP.
+
+    Só usa ``session.list_tools()`` para o modelo saber o que existe.
+    """
+    tools = (await session.list_tools()).tools
+    names = {t.name for t in tools} - {VERIFY_TOOL}
+    response = await llm.generate(
+        [Message("user", text=prompts.plan_prompt(question, prompts.describe_tools(tools)))],
+        None,
+        prompts.PLAN_SYSTEM_PROMPT,
+        json_mode=True,
+    )
+    data = _parse_json_object(response.text)
+    return plan_from_dict(data, run_id="run_" + secrets.token_hex(4), question=question, valid_tools=names)
+
+
+# ---------------------------------------------------------------------------
+# Execução
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _State:
+    session: Any
+    llm: LLM
+    max_steps: int
+    declarations: list[Any]
+    messages: list[Message] = field(default_factory=list)
+    used: int = 0  # tool calls já feitas (plano + extras); verify_answer não conta
+    receipt_ids: list[str] = field(default_factory=list)
+    answer: str = ""
+    answer_message: Message | None = None
+
+
+@dataclass
+class _Outcome:
+    payload: Any
+    receipt_ids: list[str]
+    summary: str
+    failed: bool
+
+    @property
+    def response(self) -> dict[str, Any]:
+        return {"error": self.payload} if self.failed else {"output": self.payload}
+
+
+async def _call(session: Any, name: str, args: dict[str, Any]) -> _Outcome:
+    try:
+        result = await session.call_tool(name, args)
+    except Exception as exc:  # tool inexistente, args inválidos, queda de conexão...
+        msg = f"{type(exc).__name__}: {exc}"
+        return _Outcome(payload=msg, receipt_ids=[], summary=f"erro: {msg}"[:200], failed=True)
+    failed = is_error(result)
+    return _Outcome(
+        payload=(result_text(result) or "tool error") if failed else result_payload(result),
+        receipt_ids=[] if failed else extract_receipt_ids(result),
+        summary=summarize(result),
+        failed=failed,
+    )
+
+
+async def _run_tool(state: _State, name: str, args: dict[str, Any]) -> AsyncIterator[AgentEvent | _Outcome]:
+    """Executa uma tool contando o passo. Emite ``tool_call``, ``tool_result`` e, por último, o ``_Outcome``."""
+    state.used += 1
+    step = state.used
+    yield AgentEvent("tool_call", {"step": step, "tool": name, "args": args})
+    outcome = await _call(state.session, name, args)
+    for rid in outcome.receipt_ids:
+        if rid not in state.receipt_ids:
+            state.receipt_ids.append(rid)
+    yield AgentEvent(
+        "tool_result",
+        {"step": step, "tool": name, "receipt_ids": outcome.receipt_ids, "summary": outcome.summary},
+    )
+    yield outcome
+
+
+async def _converse(state: _State) -> AsyncIterator[AgentEvent]:
+    """Deixa o modelo chamar tools (até ``max_steps``) e termina com ``state.answer``."""
+    while True:
+        can_call = state.used < state.max_steps
+        response = await state.llm.generate(
+            state.messages, state.declarations if can_call else None, prompts.SYSTEM_PROMPT
+        )
+        if not response.function_calls or not can_call:
+            state.answer = response.text.strip()
+            state.answer_message = response.as_message()
+            return
+
+        state.messages.append(response.as_message())
+        responses: list[FunctionResponse] = []
+        for call in response.function_calls:
+            if state.used >= state.max_steps:
+                responses.append(
+                    FunctionResponse(call.name, {"error": "step limit reached; answer with the data you have"}, call.id)
+                )
+                continue
+            async for item in _run_tool(state, call.name, call.args):
+                if isinstance(item, _Outcome):
+                    responses.append(FunctionResponse(call.name, item.response, call.id))
+                else:
+                    yield item
+        nudge = prompts.STEP_LIMIT_NUDGE if state.used >= state.max_steps else ""
+        state.messages.append(Message("user", text=nudge, function_responses=responses))
+
+
+async def _verify(state: _State, text: str) -> dict[str, Any]:
+    result = await state.session.call_tool(VERIFY_TOOL, {"text": text, "receipt_ids": state.receipt_ids})
+    payload = result_payload(result)
+    if is_error(result) or not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        raise RuntimeError(f"verify_answer falhou: {result_text(result) or payload}")
+    items = payload["items"]
+    all_verified = all(i.get("status") == "verified" for i in items)
+    return {"all_verified": bool(payload.get("all_verified", all_verified)) and all_verified, "items": items}
+
+
+def _cited_receipts(text: str) -> list[str]:
+    return list(dict.fromkeys(RECEIPT_RE.findall(text)))
+
+
+async def execute_plan(
+    plan: Plan, *, session: Any, llm: LLM, max_steps: int = 8, edited: bool = False
+) -> AsyncIterator[AgentEvent]:
+    """Executa um plano aprovado (possivelmente editado pelo humano).
+
+    Loop manual de tool calling (D1): o Gemini pode chamar tools além das do
+    plano só para completar a resposta, até ``max_steps`` (contando as do plano).
+    Antes de responder, sempre chama ``verify_answer``; se houver item
+    ``unverified``, pede uma correção ao modelo e verifica de novo (1 tentativa).
+    Emite, em ordem: plan_approved, (tool_call, tool_result)*, answer,
+    verification, done. Em erro: error e depois done.
+
+    ``edited`` só alimenta o campo ``edited`` do evento ``plan_approved``
+    (extensão compatível com o contrato; o backend sabe se o plano foi editado).
+    """
+    try:
+        yield AgentEvent("plan_approved", {"run_id": plan.run_id, "edited": edited})
+
+        tools = (await session.list_tools()).tools
+        state = _State(
+            session=session,
+            llm=llm,
+            max_steps=max_steps,
+            declarations=mcp_tools_to_declarations(tools, exclude={VERIFY_TOOL}),
+        )
+
+        # 1. Passos do plano aprovado.
+        results: list[dict[str, Any]] = []
+        for step in plan.steps[: max(max_steps, 0)]:
+            async for item in _run_tool(state, step.tool, step.args):
+                if isinstance(item, _Outcome):
+                    results.append({"tool": step.tool, "args": step.args, **item.response})
+                else:
+                    yield item
+        skipped = len(plan.steps) - min(len(plan.steps), max(max_steps, 0))
+        state.messages.append(
+            Message("user", text=prompts.execution_prompt(plan.question, plan.assumptions, results, skipped))
+        )
+
+        # 2. O modelo completa a resposta (e pode chamar mais tools).
+        async for event in _converse(state):
+            yield event
+        if not state.answer:
+            raise RuntimeError("O modelo não devolveu uma resposta.")
+
+        # 3. Verificação obrigatória; no máximo 1 correção.
+        verification = await _verify(state, state.answer)
+        if not verification["all_verified"]:
+            bad = [i for i in verification["items"] if i.get("status") != "verified"]
+            if state.answer_message is not None:
+                state.messages.append(state.answer_message)
+            state.messages.append(Message("user", text=prompts.correction_prompt(bad)))
+            async for event in _converse(state):
+                yield event
+            if not state.answer:
+                raise RuntimeError("O modelo não devolveu a resposta corrigida.")
+            verification = await _verify(state, state.answer)
+
+        yield AgentEvent(
+            "answer",
+            {
+                "text": state.answer,
+                "receipt_ids": _cited_receipts(state.answer),
+                "receipt_base_url": os.environ.get("SPENDPROOF_PUBLIC_BASE_URL", "http://localhost:8000"),
+            },
+        )
+        yield AgentEvent("verification", verification)
+        yield AgentEvent("done", {"status": "ok"})
+    except Exception as exc:
+        yield AgentEvent("error", {"message": str(exc) or type(exc).__name__})
+        yield AgentEvent("done", {"status": "error"})
