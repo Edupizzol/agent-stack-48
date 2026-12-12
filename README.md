@@ -95,4 +95,31 @@ Copy `.env.example` to `.env`. Never commit `.env`.
 
 ## Running
 
-_Will be filled in as issues land._
+Requires [uv](https://docs.astral.sh/uv/).
+
+```bash
+uv sync
+cp .env.example .env        # then fill in the keys you have
+uv run spendproof-server    # MCP at http://localhost:8000/mcp
+```
+
+Host and port come from `SPENDPROOF_HOST` (default `0.0.0.0`) and `SPENDPROOF_PORT` (default `8000`).
+
+Check that it is up and which tools are registered:
+
+```bash
+curl http://localhost:8000/health
+# {"status":"ok","tools":["get_receipt","verify_answer", ...]}
+```
+
+Every receipt has a public page at `http://localhost:8000/r/{receipt_id}`.
+
+Connect the MCP Inspector:
+
+```bash
+npx @modelcontextprotocol/inspector
+```
+
+In the Inspector, choose transport **Streamable HTTP**, URL `http://localhost:8000/mcp`, then **Connect** and **List Tools**.
+
+Tests: `uv run pytest`.
