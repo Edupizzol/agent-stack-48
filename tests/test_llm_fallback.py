@@ -151,9 +151,9 @@ def test_fallback_padrao_termina_nos_modelos_leves(monkeypatch: pytest.MonkeyPat
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
     monkeypatch.delenv("GEMINI_FALLBACK_MODELS", raising=False)
     llm = GeminiLLM()
-    assert llm.models[0] == "gemini-3.8-flash"  # o principal não muda
+    assert llm.models[0] == llm_mod.DEFAULT_MODEL  # o principal não muda
     assert llm.models[-3:] == ["gemini-3.1-flash-lite", "gemma-4-31b-it", "gemma-4-26b-a4b-it"]
-    assert llm.models.index("gemini-3.5-flash-lite") < llm.models.index("gemini-3.1-flash-lite")
+    assert llm.models.index("gemini-3.5-flash") < llm.models.index("gemini-3.1-flash-lite")
 
 
 def test_next_model_pula_os_que_estao_em_descanso(monkeypatch: pytest.MonkeyPatch) -> None:

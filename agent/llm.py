@@ -17,13 +17,13 @@ from typing import Any, Literal, Protocol
 
 log = logging.getLogger("spendproof.llm")
 
-DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 # Modelos tentados, em ordem, quando o anterior estoura a cota (429) ou falha.
 # No Free Tier a cota é por modelo, então cada um tem o seu limite diário.
 # Os três últimos (3.1 Flash-Lite e Gemma 4) são mais leves, mas passaram no fluxo
 # completo (plano JSON, tool calls, recibo, verify_answer) e cada um tem cota própria.
 DEFAULT_FALLBACK_MODELS = (
-    "gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite,"
+    "gemini-3.8-flash,gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,"
     "gemini-3.1-flash-lite,gemma-4-31b-it,gemma-4-26b-a4b-it"
 )
 # Tempo que um modelo fica de fora antes de ser tentado de novo: 600 s quando
