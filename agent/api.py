@@ -274,20 +274,28 @@ async def check_mcp(timeout: float) -> dict[str, Any]:
 
 
 async def check_gemini(timeout: float) -> dict[str, Any]:
-    """Uma chamada mínima ao modelo. Gasta 1 pedido de cota; por isso o resultado fica em cache."""
+    """Uma chamada mínima ao modelo. Gasta 1 pedido de cota; por isso o resultado fica em cache.
+
+    O ping começa pelo primeiro modelo da fila que não está em descanso (o mesmo que
+    uma pergunta usaria agora), não sempre pelo principal, e diz qual modelo respondeu.
+    """
     started = time.monotonic()
+    queue: dict[str, Any] = {}
     try:
         llm = make_llm()
+        if hasattr(llm, "next_model"):
+            queue = {"tried_first": llm.next_model(), "cooling_down": llm.cooling_down()}
         async with asyncio.timeout(timeout):
             await llm.generate([Message("user", text="ping")], None, "Responda apenas: ok")
         return {
             "ok": True,
             "model": getattr(llm, "last_model", None),
+            **queue,
             "latency_ms": int((time.monotonic() - started) * 1000),
         }
     except Exception as exc:
         kind = classify(exc)
-        out: dict[str, Any] = {"ok": False, "detail": friendly_message(exc)}
+        out: dict[str, Any] = {"ok": False, "detail": friendly_message(exc), **queue}
         if kind:
             out["reason"] = kind
         return out
