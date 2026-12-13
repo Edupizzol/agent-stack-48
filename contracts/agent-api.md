@@ -100,7 +100,7 @@ async def execute_plan(plan: Plan, *, session, llm, max_steps: int = 8) -> Async
 | `error` | `{"message": str}` |
 | `done` | `{"status": "ok" \| "error"}` |
 
-- `VerifyItem` = `{"text_span", "value", "currency", "metric", "status": "verified"|"unverified", "receipt_id", "reason"}`. O `reason` vale `null` ou um de `no_receipt`, `value_mismatch`, `metric_mismatch`.
+- `VerifyItem` = `{"text_span", "value", "currency", "metric", "status": "verified"|"unverified", "receipt_id", "reason"}`. O `reason` vale `null` ou um de `metric_mismatch`, `period_mismatch`, `value_mismatch`, `no_receipt` (nessa ordem de prioridade, como no `verify_answer`).
 - A página de um recibo é `{receipt_base_url}/r/{receipt_id}`, servida pelo MCP server (A4). O `receipt_base_url` vem de `SPENDPROOF_PUBLIC_BASE_URL`.
 
 ### O que a UI faz com isso
@@ -116,7 +116,7 @@ As tools e o recibo seguem **`contracts/tools.md`** e **`contracts/receipt.schem
 
 - **Respostas.** Sucesso é `{"result": {...}, "receipt_ids": [...]}`: o agente desembrulha o `result` e lê os `receipt_ids` do nível de cima. Erro é `{"error": {"code", "message"}}` (`not_found`, `bad_params`, `upstream_error`, `rate_limited`, `unverifiable`): vira um `tool_result` com `summary` `"erro: <code>: <message>"` e sem `receipt_ids`, e o modelo recebe o erro como erro. Um `isError` do próprio MCP (argumentos inválidos, exceção) é tratado do mesmo jeito.
 - **Claims -> `VerifyItem`.** O `verify_answer` devolve `{"result": {"claims", "all_verified"}}`. Cada claim vira um `VerifyItem` do evento `verification` (a seção 2 não muda): `value` ← `amount`, `currency` ← `unit`, `metric` ← `claim.metric` ou `null`, `status` e `receipt_id` iguais. O `reason` é `claim.reason` (se for um dos três valores da seção 2); sem ele, um item `unverified` com `receipt_id` nulo vira `no_receipt`, e os demais `unverified` viram `value_mismatch`. Item `verified` tem `reason: null`.
-- **`metric` é opcional em todo lugar.** Ele ainda não está no contrato do Eduardo (a semântica obligated/outlay e empenhado/liquidado/pago está pendente). Se vier (parâmetro das tools, campo dos values e das claims, `reason: "metric_mismatch"`), o agente usa; se não vier, funciona sem. Nesse caso o prompt manda o agente dizer a métrica pelo nome do campo (`obligated_amount` → "obligated") e o tipo de ano pelo `period` (`"FY2025"` = ano fiscal; `"2025"` = ano civil).
+- **`metric` é opcional em todo lugar** e já faz parte do contrato oficial (A9, #51): parâmetro `metric` em `agency_summary`, `search_spending` e `top_recipients` (EUA: `obligated` padrão e `outlay`; Brasil: `pago` padrão, `empenhado` e `liquidado`), `metric` opcional nos `values` do recibo e nas `claims`, e `agency_summary` devolvendo `amount` + `metric` (com o alias `<métrica>_amount`, que o `tools_bridge` também lê). Se uma tool não trouxer `metric`, o agente funciona sem e diz a métrica pelo nome do campo; o tipo de ano vem do `period` (`"FY2025"` = ano fiscal; `"2025"` = ano civil).
 - **MCP fake** (`agent/dev/fake_server.py`): implementa o contrato oficial **mais** a extensão `metric` (padrão `obligated` nos EUA e `pago` no Brasil). O schema do recibo ainda não aceita `metric` nos values; por isso o fake guarda a métrica de cada recibo à parte e a põe nos resultados das tools e nas claims.
 
 ## 4. Variáveis de ambiente usadas pelo agente

@@ -71,7 +71,7 @@ def mcp_tools_to_declarations(
 # O servidor pode devolver o erro como resultado normal ou com ``isError``;
 # os dois caminhos acabam em ``ToolOutput(ok=False)``.
 
-VERIFY_REASONS = frozenset({"no_receipt", "value_mismatch", "metric_mismatch"})
+VERIFY_REASONS = frozenset({"no_receipt", "value_mismatch", "metric_mismatch", "period_mismatch"})
 
 
 @dataclass

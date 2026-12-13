@@ -226,6 +226,7 @@ def test_claim_com_reason_do_servidor_usa_o_reason_dele():
     base = {"text_span": "$1 bi", "amount": 1e9, "unit": "USD", "status": "unverified", "receipt_id": "rcpt_a1b2c3d4"}
     assert claim_to_item({**base, "reason": "metric_mismatch", "metric": "outlay"})["reason"] == "metric_mismatch"
     assert claim_to_item({**base, "reason": "no_receipt"})["reason"] == "no_receipt"
+    assert claim_to_item({**base, "reason": "period_mismatch"})["reason"] == "period_mismatch"  # A13 (#51)
     assert claim_to_item({**base, "reason": "algo_novo"})["reason"] == "value_mismatch"  # fora do contrato do evento
 
 
