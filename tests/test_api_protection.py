@@ -23,6 +23,12 @@ from agent.llm import GeminiLLM
 from tests.test_api import FakeSession, make_sample_plan, parse_sse
 
 QUESTION = "How much did NASA obligate in FY2025?"
+# Desliga o teto global e o limite por navegador, para testar só o limite por IP.
+NO_DEMO_LIMITS = {
+    "SPENDPROOF_DEMO_LIMIT_PER_MINUTE": "0",
+    "SPENDPROOF_DEMO_LIMIT_PER_HOUR": "0",
+    "SPENDPROOF_BROWSER_RATE_LIMIT": "0",
+}
 
 
 def _quota_error() -> errors.APIError:
@@ -78,7 +84,8 @@ def env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     for name in (
         "SPENDPROOF_RATE_LIMIT", "SPENDPROOF_RATE_WINDOW_SECONDS", "SPENDPROOF_TRUSTED_PROXY_HOPS",
         "SPENDPROOF_ASK_TIMEOUT", "SPENDPROOF_RUN_TIMEOUT", "SPENDPROOF_ANSWER_CACHE",
-        "SPENDPROOF_ANSWER_CACHE_TTL", "SPENDPROOF_HEALTH_CACHE_TTL",
+        "SPENDPROOF_ANSWER_CACHE_TTL", "SPENDPROOF_HEALTH_CACHE_TTL", "SPENDPROOF_BROWSER_RATE_LIMIT",
+        "SPENDPROOF_DEMO_LIMIT_PER_MINUTE", "SPENDPROOF_DEMO_LIMIT_PER_HOUR",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -133,7 +140,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
 
 def test_rajada_de_30_pedidos_recebe_429_nos_excedentes(env: SimpleNamespace) -> None:
-    client = env.build(SPENDPROOF_ANSWER_CACHE="0")
+    client = env.build(SPENDPROOF_ANSWER_CACHE="0", **NO_DEMO_LIMITS)
     codes = [client.post("/ask", json={"question": f"NASA {i}?"}).status_code for i in range(30)]
     assert codes[:10] == [200] * 10
     assert codes[10:] == [429] * 20
@@ -162,7 +169,7 @@ def test_rate_limit_configuravel_e_separado_por_rota(env: SimpleNamespace) -> No
 
 
 def test_rate_limit_zero_desliga(env: SimpleNamespace) -> None:
-    client = env.build(SPENDPROOF_RATE_LIMIT="0", SPENDPROOF_ANSWER_CACHE="0")
+    client = env.build(SPENDPROOF_RATE_LIMIT="0", SPENDPROOF_ANSWER_CACHE="0", **NO_DEMO_LIMITS)
     assert all(client.post("/ask", json={"question": f"q{i}"}).status_code == 200 for i in range(25))
 
 
@@ -532,3 +539,96 @@ def test_answer_cache_limita_tamanho() -> None:
         cache.put(q, {"steps": [], "assumptions": []}, [], None)
     assert cache.get("a") is None
     assert cache.get("b") is not None and cache.get("c") is not None
+
+
+# ---------------------------------------------------------------------------
+# Teto global da demo e limite por navegador (#39)
+# ---------------------------------------------------------------------------
+
+
+def test_teto_global_barra_a_setima_pergunta_nova_no_minuto(env: SimpleNamespace) -> None:
+    # Limite por IP e por navegador desligados: só o teto global vale.
+    client = env.build(SPENDPROOF_RATE_LIMIT="0", SPENDPROOF_BROWSER_RATE_LIMIT="0")
+    codes = [client.post("/ask", json={"question": f"pergunta nova {i}?"}).status_code for i in range(7)]
+    assert codes == [200] * 6 + [429]
+    assert env.plan_calls == 6  # a 7ª não chegou ao Gemini
+
+    resp = client.post("/ask", json={"question": "mais uma nova?"})
+    assert resp.status_code == 429
+    assert resp.json()["detail"] == (
+        "A demo está com muita procura agora; tente em 1 minuto. "
+        "Perguntas de exemplo continuam respondendo na hora."
+    )
+    assert 1 <= int(resp.headers["retry-after"]) <= 60
+    # Pessoas diferentes (outro navegador) dividem o mesmo teto.
+    other = TestClient(env.app)
+    assert other.post("/ask", json={"question": "de outro navegador?"}).status_code == 429
+
+
+def test_cache_hit_passa_com_o_teto_estourado(env: SimpleNamespace) -> None:
+    client = env.build(
+        SPENDPROOF_RATE_LIMIT="0", SPENDPROOF_BROWSER_RATE_LIMIT="0", SPENDPROOF_DEMO_LIMIT_PER_MINUTE="1"
+    )
+    first = client.post("/ask", json={"question": QUESTION})
+    assert first.status_code == 200 and first.json()["cached"] is False
+    with client.stream("POST", f"/approve/{first.json()['run_id']}") as resp:
+        assert resp.status_code == 200
+        "".join(resp.iter_text())
+    # O teto (1/min) já foi usado: pergunta nova é barrada...
+    assert client.post("/ask", json={"question": "outra pergunta?"}).status_code == 429
+    # ...mas a repetida vem do cache, sem Gemini, e responde.
+    again = client.post("/ask", json={"question": QUESTION})
+    assert again.status_code == 200 and again.json()["cached"] is True
+    with client.stream("POST", f"/approve/{again.json()['run_id']}") as resp:
+        assert resp.status_code == 200
+        body = "".join(resp.iter_text())
+    assert '"cached": true' in body
+    assert env.plan_calls == 1
+
+
+def test_health_deep_mostra_o_teto_global(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = env.build(SPENDPROOF_DEMO_LIMIT_PER_MINUTE="6", SPENDPROOF_DEMO_LIMIT_PER_HOUR="40")
+    before = client.get("/health/deep").json()["demo_quota"]  # já põe o health em cache
+    assert before["minute"] == {"limit": 6, "used": 0, "remaining": 6}
+    for i in range(2):
+        assert client.post("/ask", json={"question": f"q{i}"}).status_code == 200
+    body = client.get("/health/deep").json()
+    assert body["cached"] is True  # o teto é calculado por requisição, fora do cache
+    assert body["demo_quota"] == {
+        "minute": {"limit": 6, "used": 2, "remaining": 4},
+        "hour": {"limit": 40, "used": 2, "remaining": 38},
+    }
+
+
+def test_cookie_limita_por_navegador(env: SimpleNamespace) -> None:
+    client = env.build(
+        SPENDPROOF_RATE_LIMIT="0",
+        SPENDPROOF_BROWSER_RATE_LIMIT="2",
+        SPENDPROOF_DEMO_LIMIT_PER_MINUTE="0",
+        SPENDPROOF_DEMO_LIMIT_PER_HOUR="0",
+    )
+    first = client.post("/ask", json={"question": "a?"})
+    assert first.status_code == 200
+    assert api.BROWSER_COOKIE in first.cookies  # o primeiro pedido recebe o cookie
+    assert client.post("/ask", json={"question": "b?"}).status_code == 200
+    blocked = client.post("/ask", json={"question": "c?"})
+    assert blocked.status_code == 429
+    assert "navegador" in blocked.json()["detail"]
+    # Outro navegador (sem o cookie) tem o próprio limite.
+    other = TestClient(env.app)
+    assert other.post("/ask", json={"question": "d?"}).status_code == 200
+
+
+def test_demo_quota_janela_por_minuto_e_por_hora() -> None:
+    now = [0.0]
+    quota = api.DemoQuota([("minute", 2, 60), ("hour", 3, 3600)], clock=lambda: now[0])
+    assert quota.acquire() is None and quota.acquire() is None
+    assert quota.acquire() == pytest.approx(60)
+    now[0] = 61
+    assert quota.acquire() is None  # minuto liberou; hora agora cheia (3)
+    now[0] = 200
+    assert quota.acquire() == pytest.approx(3400)  # libera quando o 1º pedido sai da hora
+    assert quota.status() == {
+        "minute": {"limit": 2, "used": 0, "remaining": 2},
+        "hour": {"limit": 3, "used": 3, "remaining": 0},
+    }

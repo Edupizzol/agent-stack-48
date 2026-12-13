@@ -56,12 +56,17 @@ make_envfile() {  # <saida> <public_base_url>
         # as mesmas perguntas e o recibo continua com o mesmo response_sha256.
         echo "SPENDPROOF_HTTP_CACHE=1"
         echo "SPENDPROOF_HTTP_CACHE_TTL=21600"
-        # Um proxy (o do BoxLite) na frente: o IP real é o último do X-Forwarded-For.
-        echo "SPENDPROOF_TRUSTED_PROXY_HOPS=1"
-        # Limite por IP mais folgado no box (o padrão do código é 10) enquanto não
-        # se confirma que o proxy do BoxLite manda X-Forwarded-For: sem ele, todos
-        # os usuários dividem o mesmo limite. Confira em /health/deep (campo client).
-        echo "SPENDPROOF_RATE_LIMIT=30"
+        # Limite por IP DESLIGADO no box: o proxy do BoxLite não repassa o IP do
+        # cliente. Medido em 2026-12-12: o X-Forwarded-For chega com 1 entrada só,
+        # o IP de um balanceador do Google (35.191.0.0/16, muda a cada pedido), e
+        # o IP real não aparece em nenhum cabeçalho; um XFF forjado é descartado.
+        # Por IP, o limite separaria balanceadores, não pessoas. No lugar dele:
+        # teto global das perguntas que chamam o Gemini (cache hit não conta) e
+        # um limite por navegador via cookie (fácil de burlar; camada extra).
+        echo "SPENDPROOF_RATE_LIMIT=0"
+        echo "SPENDPROOF_DEMO_LIMIT_PER_MINUTE=6"
+        echo "SPENDPROOF_DEMO_LIMIT_PER_HOUR=40"
+        echo "SPENDPROOF_BROWSER_RATE_LIMIT=10"
         echo "PORT=8080"
         # O proxy do BoxLite já responde CORS; a app não pode repetir o cabeçalho.
         echo "SPENDPROOF_CORS_ORIGINS=off"
