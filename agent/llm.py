@@ -20,7 +20,12 @@ log = logging.getLogger("spendproof.llm")
 DEFAULT_MODEL = "gemini-3.8-flash"
 # Modelos tentados, em ordem, quando o anterior estoura a cota (429) ou falha.
 # No Free Tier a cota é por modelo, então cada um tem o seu limite diário.
-DEFAULT_FALLBACK_MODELS = "gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite"
+# Os três últimos (3.1 Flash-Lite e Gemma 4) são mais leves, mas passaram no fluxo
+# completo (plano JSON, tool calls, recibo, verify_answer) e cada um tem cota própria.
+DEFAULT_FALLBACK_MODELS = (
+    "gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite,"
+    "gemini-3.1-flash-lite,gemma-4-31b-it,gemma-4-26b-a4b-it"
+)
 # Tempo que um modelo fica de fora antes de ser tentado de novo: 600 s quando
 # estourou a cota diária (ou está indisponível, 404); 60 s quando o 429 é do
 # limite por minuto (ou não diz qual é), que volta logo.
@@ -190,11 +195,20 @@ class GeminiLLM:
             return self.cooldown_seconds
         return self.minute_cooldown_seconds
 
+    def cooling_down(self) -> list[str]:
+        """Modelos da fila que estão em descanso agora."""
+        now = time.monotonic()
+        return [m for m in self.models if _COOLDOWN_UNTIL.get(m, 0) > now]
+
     def _candidate_models(self) -> list[str]:
         """Modelos fora do descanso, na ordem. Se todos estão de fora, tenta todos."""
-        now = time.monotonic()
-        available = [m for m in self.models if _COOLDOWN_UNTIL.get(m, 0) <= now]
+        resting = set(self.cooling_down())
+        available = [m for m in self.models if m not in resting]
         return available or list(self.models)
+
+    def next_model(self) -> str:
+        """O primeiro modelo que a próxima chamada vai tentar."""
+        return self._candidate_models()[0]
 
     async def _generate_with_fallback(self, messages: list[Message], config: Any) -> Any:
         """Chama o Gemini trocando de modelo quando um estoura a cota.

@@ -143,3 +143,22 @@ def test_cooldown_por_minuto_configuravel(monkeypatch: pytest.MonkeyPatch) -> No
     llm, _ = _llm(monkeypatch, {"m1": [_err_msg(429, "per minute")], "m2": [_ok()]})
     _run(llm)
     assert llm_mod._COOLDOWN_UNTIL["m1"] == 15.0
+
+
+def test_fallback_padrao_termina_nos_modelos_leves(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_FALLBACK_MODELS", raising=False)
+    llm = GeminiLLM()
+    assert llm.models[0] == "gemini-3.8-flash"  # o principal não muda
+    assert llm.models[-3:] == ["gemini-3.1-flash-lite", "gemma-4-31b-it", "gemma-4-26b-a4b-it"]
+    assert llm.models.index("gemini-3.5-flash-lite") < llm.models.index("gemini-3.1-flash-lite")
+
+
+def test_next_model_pula_os_que_estao_em_descanso(monkeypatch: pytest.MonkeyPatch) -> None:
+    llm, _ = _llm(monkeypatch, {})
+    assert llm.next_model() == "m1" and llm.cooling_down() == []
+    llm_mod._COOLDOWN_UNTIL["m1"] = llm_mod.time.monotonic() + 600
+    assert llm.next_model() == "m2"
+    assert llm.cooling_down() == ["m1"]

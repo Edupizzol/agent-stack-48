@@ -420,6 +420,37 @@ def test_health_deep_refaz_depois_do_ttl(env: SimpleNamespace, monkeypatch: pyte
     assert pings[0] == 2
 
 
+def test_health_deep_comeca_pelo_primeiro_modelo_fora_do_descanso(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent import llm as llm_mod
+
+    calls: list[str] = []
+
+    async def generate_content(*, model: str, contents: Any, config: Any) -> Any:
+        calls.append(model)
+        part = SimpleNamespace(text="ok", thought=False, function_call=None)
+        return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
+
+    def make() -> Any:
+        llm = llm_mod.GeminiLLM()
+        llm._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+        return llm
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.setenv("GEMINI_MODEL", "m1")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "m2,m3")
+    monkeypatch.setattr(llm_mod, "_COOLDOWN_UNTIL", {"m1": llm_mod.time.monotonic() + 600})
+    monkeypatch.setattr(api, "make_llm", make)
+    body = env.build().get("/health/deep").json()
+    assert calls == ["m2"]  # não gasta chamada com o principal em descanso
+    assert body["gemini"]["ok"] is True
+    assert body["gemini"]["model"] == "m2"
+    assert body["gemini"]["tried_first"] == "m2"
+    assert body["gemini"]["cooling_down"] == ["m1"]
+
+
 def test_health_deep_degradado(env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     pings = [0]
     monkeypatch.setattr(api, "make_llm", lambda: _PingLLM(pings, _quota_error()))
