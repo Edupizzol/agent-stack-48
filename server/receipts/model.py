@@ -18,6 +18,13 @@ Kind = Literal["source", "derived"]
 Source = Literal["usaspending", "portal_transparencia", "bcb_ptax", "sandcovery", "spendproof"]
 Method = Literal["GET", "POST", "COMPUTE"]
 Unit = Literal["USD", "BRL", "percent", "BRL_per_USD"]
+Metric = Literal["obligated", "outlay", "empenhado", "liquidado", "pago"]
+
+# Spending stages per country (contracts/tools.md, "Metrics"); the first is the default.
+METRICS: dict[str, tuple[str, ...]] = {
+    "US": ("obligated", "outlay"),
+    "BR": ("pago", "empenhado", "liquidado"),
+}
 
 SOURCE_SOURCES = frozenset({"usaspending", "portal_transparencia", "bcb_ptax"})
 DERIVED_SOURCES = frozenset({"sandcovery", "spendproof"})
@@ -30,6 +37,15 @@ class Value(BaseModel):
     amount: float
     unit: Unit
     period: str = Field(min_length=1)
+    metric: Metric | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: Any) -> dict[str, Any]:
+        # `metric` is optional in the schema, which has no null for it: omit it when unknown.
+        data = handler(self)
+        if data.get("metric") is None:
+            data.pop("metric", None)
+        return data
 
 
 class Derived(BaseModel):

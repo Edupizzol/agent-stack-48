@@ -10,14 +10,15 @@ import json
 from pathlib import Path
 
 import pytest
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import Draft202012Validator
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from agent.dev.fake_server import FIXTURES_PATH, FakeData, create_server, verify_text
+from tests.schema_check import format_checker
 
 ROOT = Path(__file__).resolve().parents[1]
 VALIDATOR = Draft202012Validator(
-    json.loads((ROOT / "contracts" / "receipt.schema.json").read_text()), format_checker=FormatChecker()
+    json.loads((ROOT / "contracts" / "receipt.schema.json").read_text()), format_checker=format_checker()
 )
 
 NASA = {"country": "US", "agency": "NASA", "fiscal_year": 2025}

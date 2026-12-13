@@ -19,7 +19,7 @@ from typing import Any
 
 import httpx
 import pytest
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import Draft202012Validator
 
 from server.tools.compute import (
     DEFAULT_MAX_CODE_BYTES,
@@ -41,12 +41,13 @@ from server.tools.sandcovery_client import (
     SandboxTimeoutError,
     SandcoveryClient,
 )
+from tests.schema_check import format_checker
 
 RCPT_ID_RE = re.compile(r"^rcpt_[0-9a-f]{8}$")
 ROOT = Path(__file__).resolve().parents[1]
 RECEIPT_VALIDATOR = Draft202012Validator(
     json.loads((ROOT / "contracts" / "receipt.schema.json").read_text()),
-    format_checker=FormatChecker(),
+    format_checker=format_checker(),
 )
 
 

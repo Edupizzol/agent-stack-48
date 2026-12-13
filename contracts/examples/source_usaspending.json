@@ -3,14 +3,31 @@
   "kind": "source",
   "source": "usaspending",
   "method": "GET",
-  "endpoint": "/api/v2/agency/080/obligations_by_award_category/",
-  "params": { "fiscal_year": 2025 },
-  "request_url": "https://api.usaspending.gov/api/v2/agency/080/obligations_by_award_category/?fiscal_year=2025",
+  "endpoint": "/api/v2/agency/080/budgetary_resources/",
+  "params": {},
+  "request_url": "https://api.usaspending.gov/api/v2/agency/080/budgetary_resources/",
   "public_url": "https://www.usaspending.gov/agency/national-aeronautics-and-space-administration?fy=2025",
   "retrieved_at": "2026-12-12T20:15:03Z",
   "response_sha256": "9b2e4c1d7a6f3e8b0c5d2a9f4e1b7c3d6a8e0f2b5c9d1e4a7b3f6c8d0e2a5b9c",
-  "excerpt": { "total_aggregated_amount": 24875000000.0 },
+  "excerpt": {
+    "fiscal_year": 2025,
+    "agency_total_obligated": 24875000000.0,
+    "agency_total_outlayed": 23140000000.0
+  },
   "values": [
-    { "label": "NASA total obligations", "amount": 24875000000.0, "unit": "USD", "period": "FY2025" }
+    {
+      "label": "NASA total obligations",
+      "amount": 24875000000.0,
+      "unit": "USD",
+      "period": "FY2025",
+      "metric": "obligated"
+    },
+    {
+      "label": "NASA total outlays",
+      "amount": 23140000000.0,
+      "unit": "USD",
+      "period": "FY2025",
+      "metric": "outlay"
+    }
   ]
 }

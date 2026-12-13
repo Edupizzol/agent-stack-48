@@ -3,16 +3,17 @@ from datetime import date
 from pathlib import Path
 
 import pytest
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import Draft202012Validator
 
 from server.adapters import ptax
 from server.adapters.base import BadParams, HttpResult, NotFound
+from tests.schema_check import format_checker
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures" / "ptax"
 VALIDATOR = Draft202012Validator(
     json.loads((ROOT / "contracts" / "receipt.schema.json").read_text()),
-    format_checker=FormatChecker(),
+    format_checker=format_checker(),
 )
 
 DAY = "dolar_dia_2025-03-14.json"

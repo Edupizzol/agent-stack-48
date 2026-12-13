@@ -29,8 +29,8 @@ RUNNER_FILENAME = "runner.py"
 
 # Units and metrics accepted in a value object (contracts/receipt.schema.json).
 VALID_UNITS = frozenset({"USD", "BRL", "percent", "BRL_per_USD"})
-# ``metric`` is not in the receipt schema yet (pending with the server owner). When the
-# code's value object carries one, it is validated and kept; otherwise it is simply absent.
+# ``metric`` is optional in a value (contracts/receipt.schema.json). When the code's value
+# object carries one, it is validated and kept; otherwise it is simply absent.
 VALID_METRICS = frozenset({"obligated", "outlay", "empenhado", "liquidado", "pago"})
 _STDERR_SNIPPET_LIMIT = 1000
 

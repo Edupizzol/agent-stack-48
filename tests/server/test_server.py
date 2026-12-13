@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import Draft202012Validator
 from starlette.testclient import TestClient
 
 from server import main as server_main
@@ -12,10 +12,11 @@ from server.receipts import store as store_module
 from server.receipts.model import Receipt
 from server.receipts.store import get_store
 from server.tools import receipt_tools
+from tests.schema_check import format_checker
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = json.loads((ROOT / "contracts" / "receipt.schema.json").read_text())
-VALIDATOR = Draft202012Validator(SCHEMA, format_checker=FormatChecker())
+VALIDATOR = Draft202012Validator(SCHEMA, format_checker=format_checker())
 EXAMPLES = ROOT / "contracts" / "examples"
 
 OPTIONAL_MODULES = [

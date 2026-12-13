@@ -15,7 +15,7 @@ USASPENDING_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "usaspendi
 
 USASPENDING_ROUTES = {
     ("GET", "/api/v2/references/toptier_agencies/"): "toptier_agencies.json",
-    ("GET", "/api/v2/agency/080/obligations_by_award_category/"): "obligations_by_award_category_080_fy2025.json",
+    ("GET", "/api/v2/agency/080/budgetary_resources/"): "budgetary_resources_080.json",
     ("POST", "/api/v2/search/spending_by_award/"): "spending_by_award_satellite_nasa.json",
     ("POST", "/api/v2/search/spending_by_category/recipient/"): "spending_by_category_recipient_nasa.json",
 }
@@ -59,7 +59,6 @@ def tmp_store(monkeypatch, tmp_path):
 
 @pytest.fixture
 def receipt_validator():
-    from jsonschema import Draft202012Validator, FormatChecker
+    from tests.schema_check import receipt_validator as make_validator
 
-    schema = json.loads((Path(__file__).resolve().parents[1] / "contracts" / "receipt.schema.json").read_text())
-    return Draft202012Validator(schema, format_checker=FormatChecker())
+    return make_validator()

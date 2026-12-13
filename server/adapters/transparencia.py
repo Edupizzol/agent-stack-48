@@ -13,7 +13,9 @@ Endpoints used:
 Rules (contracts/tools.md):
 - `period` is the calendar year as a string ("2025"); amounts are always BRL and
   never converted here.
-- "Obligated" maps to `empenhado`.
+- Metrics (contracts/tools.md, "Metrics"): `pago` (default), `empenhado` and
+  `liquidado`, read from the fields of the same names in both spending
+  endpoints. Each call returns amounts of the requested metric only.
 - Money fields come as Brazilian-formatted strings ("1.234.567,89"); see parse_brl.
 - Every spending call (one page) produces one source receipt with the exact raw
   bytes. When a result spans several pages, a derived receipt (source
@@ -36,7 +38,7 @@ import unicodedata
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from server.adapters.base import AdapterError, BadParams, NotFound, UpstreamError, http_request
+from server.adapters.base import AdapterError, BadParams, NotFound, UpstreamError, check_metric, http_request
 from server.receipts.model import Receipt, Value, make_derived_receipt, make_source_receipt
 
 BASE_URL = "https://api.portaldatransparencia.gov.br/api-de-dados"
@@ -256,14 +258,15 @@ class TransparenciaAdapter:
 
     # ----------------------------------------------------------- fetchers
 
-    def _orgao_rows(self, code: str, year: str) -> tuple[list[dict], list[Receipt]]:
+    def _orgao_rows(self, code: str, year: str, metric: str) -> tuple[list[dict], list[Receipt]]:
         def values(row: dict, period: str) -> list[Value]:
             return [
                 Value(
-                    label=f"empenhado {row.get('codigoOrgao')} {row.get('orgao')}",
-                    amount=parse_brl(row.get("empenhado")),
+                    label=f"{metric} {row.get('codigoOrgao')} {row.get('orgao')}",
+                    amount=parse_brl(row.get(metric)),
                     unit="BRL",
                     period=period,
+                    metric=metric,
                 )
             ]
 
@@ -278,14 +281,15 @@ class TransparenciaAdapter:
             raise NotFound(f"no spending for órgão {code} in {year}")
         return rows, receipts
 
-    def _funcao_rows(self, funcao: str, year: str) -> tuple[list[dict], list[Receipt]]:
+    def _funcao_rows(self, funcao: str, year: str, metric: str) -> tuple[list[dict], list[Receipt]]:
         def values(row: dict, period: str) -> list[Value]:
             return [
                 Value(
-                    label=f"empenhado acao {row.get('codigoAcao')} {row.get('acao')}",
-                    amount=parse_brl(row.get("empenhado")),
+                    label=f"{metric} acao {row.get('codigoAcao')} {row.get('acao')}",
+                    amount=parse_brl(row.get(metric)),
                     unit="BRL",
                     period=period,
+                    metric=metric,
                 )
             ]
 
@@ -302,20 +306,20 @@ class TransparenciaAdapter:
 
     @staticmethod
     def _total(
-        receipts: list[Receipt], amount: float, label: str, period: str, endpoint: str, params: dict
+        receipts: list[Receipt], amount: float, label: str, period: str, endpoint: str, params: dict, metric: str
     ) -> list[Receipt]:
         """Attach the total: in the only source receipt, or as a derived receipt."""
-        total = Value(label=label, amount=amount, unit="BRL", period=period)
+        total = Value(label=label, amount=amount, unit="BRL", period=period, metric=metric)
         if len(receipts) == 1:
             receipts[0].values.insert(0, total)
             return receipts
-        result = {"label": label, "amount": amount, "unit": "BRL", "period": period}
+        result = {"label": label, "amount": amount, "unit": "BRL", "period": period, "metric": metric}
         derived = make_derived_receipt(
             source="spendproof",
             endpoint=endpoint,
             params=params,
             inputs=[r.id for r in receipts],
-            code="sum of all 'empenhado' values across the input receipts (one per API page)",
+            code=f"sum of all '{metric}' values across the input receipts (one per API page)",
             result=result,
             stdout="",
             values=[total],
@@ -324,35 +328,41 @@ class TransparenciaAdapter:
 
     # ------------------------------------------------------ SpendingAdapter
 
-    def agency_summary(self, *, agency: str, fiscal_year: int) -> tuple[dict, list[Receipt]]:
-        """Total empenhado of one órgão in a calendar year.
+    def agency_summary(
+        self, *, agency: str, fiscal_year: int, metric: str | None = None
+    ) -> tuple[dict, list[Receipt]]:
+        """Total of one metric (pago by default) of one órgão in a calendar year.
 
         `agency` is a SIAFI code ("24000"), a sigla in ORGAO_ALIASES ("MCTI") or a
         name searched in /orgaos-siafi. A code ending in 000 is an órgão superior and
         sums all its entidades vinculadas.
         """
+        metric = check_metric(self.country, metric, tool="agency_summary")
         year = self._check_year(fiscal_year)
         code, name = self._resolve_orgao(agency)
-        rows, receipts = self._orgao_rows(code, year)
-        total = round(sum(parse_brl(r.get("empenhado")) for r in rows), 2)
+        rows, receipts = self._orgao_rows(code, year, metric)
+        total = round(sum(parse_brl(r.get(metric)) for r in rows), 2)
         if name is None:
             first = rows[0]
             name = first.get("orgaoSuperior") if code.endswith("000") else first.get("orgao")
             name = name or code
         receipts = self._total(
-            receipts, total, "obligated_amount", year, "agency_summary", {"agency": code, "ano": year}
+            receipts, total, f"{metric}_amount", year, "agency_summary",
+            {"agency": code, "ano": year, "metric": metric}, metric,
         )
         result = {
             "agency_name": name,
             "agency_code": code,
-            "obligated_amount": total,
+            "amount": total,
+            "metric": metric,
             "unit": "BRL",
             "period": year,
+            f"{metric}_amount": total,  # deprecated alias (contracts/tools.md)
         }
         return result, receipts
 
     def search_spending(
-        self, *, query: str, fiscal_year: int, agency: str | None, limit: int
+        self, *, query: str, fiscal_year: int, agency: str | None, limit: int, metric: str | None = None
     ) -> tuple[dict, list[Receipt]]:
         """Spending matching `query`, by função or by órgão.
 
@@ -368,12 +378,13 @@ class TransparenciaAdapter:
         (por órgão) or the programa (por função). `total_amount` is the sum of all
         matching rows, not just the first `limit`.
         """
+        metric = check_metric(self.country, metric, tool="search_spending")
         year = self._check_year(fiscal_year)
         limit = max(1, min(int(limit or 10), 50))
         funcao = None if agency else self._match_funcao(query)
 
         if funcao:
-            rows, receipts = self._funcao_rows(funcao, year)
+            rows, receipts = self._funcao_rows(funcao, year, metric)
             items = [
                 {
                     "id": "/".join(
@@ -381,63 +392,64 @@ class TransparenciaAdapter:
                         for k in ("codigoFuncao", "codigoSubfuncao", "codigoPrograma", "codigoAcao")
                     ),
                     "recipient": r.get("programa") or "",
-                    "amount": parse_brl(r.get("empenhado")),
+                    "amount": parse_brl(r.get(metric)),
                     "description": f"{r.get('subfuncao')} | ação {r.get('codigoAcao')} {r.get('acao')}",
                     "url": f"{PUBLIC_BASE}/funcoes/{funcao}",
                 }
                 for r in rows
             ]
-            params = {"query": query, "funcao": funcao, "ano": year}
+            params = {"query": query, "funcao": funcao, "ano": year, "metric": metric}
         else:
             code, _ = self._resolve_orgao(agency or query)
-            rows, receipts = self._orgao_rows(code, year)
+            rows, receipts = self._orgao_rows(code, year, metric)
             q = _norm(query or "") if agency else ""
             matching = [r for r in rows if q and q in _norm(r.get("orgao", ""))] or rows
             items = [
                 {
                     "id": str(r.get("codigoOrgao")),
                     "recipient": r.get("orgao") or "",
-                    "amount": parse_brl(r.get("empenhado")),
-                    "description": f"Empenhado por {r.get('orgao')} ({r.get('orgaoSuperior')})",
+                    "amount": parse_brl(r.get(metric)),
+                    "description": f"{metric.capitalize()} por {r.get('orgao')} ({r.get('orgaoSuperior')})",
                     "url": f"{PUBLIC_BASE}/orgaos/{r.get('codigoOrgao')}",
                 }
                 for r in matching
             ]
-            params = {"query": query, "agency": code, "ano": year}
+            params = {"query": query, "agency": code, "ano": year, "metric": metric}
 
         items.sort(key=lambda i: i["amount"], reverse=True)
         total = round(sum(i["amount"] for i in items), 2)
-        receipts = self._total(receipts, total, "total_amount", year, "search_spending", params)
-        result = {"total_amount": total, "unit": "BRL", "period": year, "items": items[:limit]}
+        receipts = self._total(receipts, total, "total_amount", year, "search_spending", params, metric)
+        result = {"total_amount": total, "metric": metric, "unit": "BRL", "period": year, "items": items[:limit]}
         return result, receipts
 
     def top_recipients(
-        self, *, fiscal_year: int, agency: str | None, query: str | None, limit: int
+        self, *, fiscal_year: int, agency: str | None, query: str | None, limit: int, metric: str | None = None
     ) -> tuple[dict, list[Receipt]]:
-        """Entidades of an órgão ranked by empenhado.
+        """Entidades of an órgão ranked by one metric (pago by default).
 
         Limitation: the API has no yearly per-favorecido aggregate (recursos-recebidos
         is monthly rows per UG, too many to rank reliably), so "recipients" here are
         the órgãos/entidades vinculadas that receive the órgão's budget (por-orgao).
         `agency` is required. `query`, if given, keeps names containing it.
         """
+        metric = check_metric(self.country, metric, tool="top_recipients")
         year = self._check_year(fiscal_year)
         if not agency:
             raise BadParams("top_recipients for BR needs `agency` (SIAFI code, sigla or name)")
         limit = max(1, min(int(limit or 10), 50))
         code, _ = self._resolve_orgao(agency)
-        rows, receipts = self._orgao_rows(code, year)
+        rows, receipts = self._orgao_rows(code, year, metric)
         q = _norm(query or "")
         if q:
             rows = [r for r in rows if q in _norm(r.get("orgao", ""))]
             if not rows:
                 raise NotFound(f"no entidade of órgão {code} matches {query!r}")
         recipients = sorted(
-            ({"name": r.get("orgao") or "", "amount": parse_brl(r.get("empenhado"))} for r in rows),
+            ({"name": r.get("orgao") or "", "amount": parse_brl(r.get(metric))} for r in rows),
             key=lambda x: x["amount"],
             reverse=True,
         )
-        result = {"recipients": recipients[:limit], "unit": "BRL", "period": year}
+        result = {"recipients": recipients[:limit], "metric": metric, "unit": "BRL", "period": year}
         return result, receipts
 
 

@@ -141,11 +141,24 @@ def test_compute_bad_result_is_bad_params_and_saves_nothing(monkeypatch, tmp_sto
     assert out["error"]["code"] == "bad_params"
 
 
-def test_compute_value_outside_receipt_schema_is_not_saved(monkeypatch, tmp_store):
-    # compute() keeps an optional `metric`, but the receipt schema forbids it: the store refuses.
+def test_compute_value_with_metric_is_saved(monkeypatch, tmp_store, receipt_validator):
+    # `metric` is optional in a receipt value (issue #36): compute keeps it and the store saves it.
     r = _source(1.0, 2025)
     tmp_store.save(r)
     value = {"label": "x", "amount": 1.0, "unit": "USD", "period": "FY2025", "metric": "obligated"}
+    _use_sandbox(monkeypatch, envelope={"result": value, "stdout": ""})
+    out = _call(_server(), {"receipt_ids": [r.id], "code": "result = 1"})
+    assert out["result"]["values"] == [value]
+    (derived_id,) = out["receipt_ids"]
+    saved = ReceiptStore(tmp_store.path).get(derived_id)
+    assert saved.values[0].metric == "obligated"
+    receipt_validator.validate(saved.model_dump(mode="json"))
+
+
+def test_compute_unknown_metric_is_bad_params(monkeypatch, tmp_store):
+    r = _source(1.0, 2025)
+    tmp_store.save(r)
+    value = {"label": "x", "amount": 1.0, "unit": "USD", "period": "FY2025", "metric": "spent"}
     _use_sandbox(monkeypatch, envelope={"result": value, "stdout": ""})
     out = _call(_server(), {"receipt_ids": [r.id], "code": "result = 1"})
     assert out["error"]["code"] == "bad_params"

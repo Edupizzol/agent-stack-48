@@ -18,7 +18,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from server.receipts.model import Receipt
+from server.receipts.model import METRICS, Receipt
 
 USER_AGENT = "SpendProof/0.1 (+https://github.com/Edupizzol/agent-stack-48)"
 
@@ -43,6 +43,25 @@ class UpstreamError(AdapterError):
 
 class RateLimited(AdapterError):
     code = "rate_limited"
+
+
+def check_metric(country: str, metric: str | None, *, available: tuple[str, ...] | None = None, tool: str = "") -> str:
+    """Return the metric to use: `metric`, or the country's default when None.
+
+    `available` narrows the country's metrics for one tool. A metric the source does
+    not have raises BadParams: it is never swapped for another one.
+    """
+    known = METRICS[country]
+    allowed = available or known
+    if metric is None:
+        return allowed[0]
+    if not isinstance(metric, str) or metric.strip().lower() not in known:
+        raise BadParams(f"metric {metric!r} does not exist for {country}; use one of: {', '.join(known)}")
+    metric = metric.strip().lower()
+    if metric not in allowed:
+        where = f" in {tool}" if tool else ""
+        raise BadParams(f"metric {metric!r} is not available for {country}{where}; use one of: {', '.join(allowed)}")
+    return metric
 
 
 @dataclass
@@ -205,12 +224,13 @@ class SpendingAdapter(Protocol):
 
     country: str  # "US" or "BR"
 
+    # `metric` is None for the country's default; an unavailable metric raises BadParams.
     def search_spending(
-        self, *, query: str, fiscal_year: int, agency: str | None, limit: int
+        self, *, query: str, fiscal_year: int, agency: str | None, limit: int, metric: str | None = None
     ) -> tuple[dict, list[Receipt]]: ...
 
-    def agency_summary(self, *, agency: str, fiscal_year: int) -> tuple[dict, list[Receipt]]: ...
+    def agency_summary(self, *, agency: str, fiscal_year: int, metric: str | None = None) -> tuple[dict, list[Receipt]]: ...
 
     def top_recipients(
-        self, *, fiscal_year: int, agency: str | None, query: str | None, limit: int
+        self, *, fiscal_year: int, agency: str | None, query: str | None, limit: int, metric: str | None = None
     ) -> tuple[dict, list[Receipt]]: ...
