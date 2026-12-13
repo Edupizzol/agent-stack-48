@@ -29,6 +29,7 @@ TOOL_MODULES = [
     "server.tools.spending",
     "server.tools.currency",
     "server.tools.compute",
+    "server.tools.compare",
 ]
 
 

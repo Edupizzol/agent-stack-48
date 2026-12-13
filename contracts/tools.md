@@ -103,6 +103,15 @@ Check every number in an agent answer against receipts.
   - **Period** stated in the text: the period mention nearest to the number in the same sentence (for a percent, any period in the sentence, since a change spans two). `FY2025`, `FY25`, `fiscal year 2025`, `ano fiscal 2025` → fiscal year; `calendar year 2025`, `ano civil 2025` → calendar year; a bare `2025` → either; `2025-03-14` or `14/03/2025` → that day. It is compatible when the years agree: a fiscal year only with `FY` values, a calendar year only with calendar-year values, a bare year with both; a day with the same day or a year containing it. A value period that is a range (`FY2024-FY2025`) is compatible with either end. No period in the text, or a value period in another format, skips the check.
 - Receipts: none (`receipt_ids: []`).
 
+### compare_claims
+Compare two claims about the same spending against official receipts, reporting which is closer to the official figure and diagnosing divergences by metric or period.
+
+- Params: `claim_a` (str), `claim_b` (str), `receipt_ids` (list of str, min 1), `speaker_a` (str, optional, default `"Claim A"`), `speaker_b` (str, optional, default `"Claim B"`), `target_metric` (str, optional), `target_period` (str, optional)
+- Result: `{"closer_to_official": "claim_a"|"claim_b"|"tie"|null, "reference": {"receipt_id", "label", "amount", "unit", "metric", "period"}, "claim_a": <claim_eval>, "claim_b": <claim_eval>, "explanation": str}`
+  - `<claim_eval>`: `{"speaker", "text", "status": "comparable"|"no_comparable_value", "text_span", "amount", "unit", "metric", "period", "diff", "abs_diff", "error_pct", "matches_official": bool, "reason": null|"metric_mismatch"|"period_mismatch"|"value_mismatch"|"no_comparable_value", "matched_other": <reference_like>|null}`
+  - Uses the same extraction and matching rules as `verify_answer`. If a claim has no number or its unit does not match any provided receipt, only that claim gets `status: "no_comparable_value"` and `reason: "no_comparable_value"` (no tool error).
+- Receipts: 1 derived receipt (`source: "spendproof"`, `endpoint: "compare_claims"`) whose `derived.inputs` are the inspected `receipt_ids`; `values` contains the official reference value plus each comparable claim's `abs_diff` (in the reference unit) and `error_pct` (in `percent`).
+
 ## Citation format for agents
 
 Write the receipt tag right after the number: `NASA obligated $24.9B in FY2025 [rcpt_7f3a9c21].` A number without a tag is treated as unverified.

@@ -24,6 +24,7 @@ OPTIONAL_MODULES = [
     "server.tools.currency",
     "server.tools.compute",
     "server.tools.verify",
+    "server.tools.compare",
 ]
 
 
