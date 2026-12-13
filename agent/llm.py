@@ -74,10 +74,20 @@ class GeminiLLM:
     def __init__(self, api_key: str | None = None, model: str | None = None) -> None:
         from google import genai
 
+        self.model = model or os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL
+        # Vertex AI (GOOGLE_GENAI_USE_VERTEXAI=true): usa as credenciais do gcloud
+        # (ADC) e o projeto em GOOGLE_CLOUD_PROJECT, sem o limite diário do Free Tier
+        # do AI Studio. Sem isso, usa a API key do AI Studio.
+        if os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").strip().lower() in {"1", "true", "yes"}:
+            project = os.environ.get("GOOGLE_CLOUD_PROJECT")
+            if not project:
+                raise RuntimeError("GOOGLE_CLOUD_PROJECT não definido (necessário para o Vertex AI).")
+            location = os.environ.get("GOOGLE_CLOUD_LOCATION") or "global"
+            self._client = genai.Client(vertexai=True, project=project, location=location)
+            return
         key = api_key or os.environ.get("GEMINI_API_KEY")
         if not key:
             raise RuntimeError("GEMINI_API_KEY não definida (coloque no .env ou no ambiente).")
-        self.model = model or os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL
         self._client = genai.Client(api_key=key)
 
     @staticmethod
