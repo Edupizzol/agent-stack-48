@@ -17,10 +17,10 @@ from typing import Any, Literal, Protocol
 
 log = logging.getLogger("spendproof.llm")
 
-DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 # Modelos tentados, em ordem, quando o anterior estoura a cota (429) ou falha.
 # No Free Tier a cota é por modelo, então cada um tem o seu limite diário.
-DEFAULT_FALLBACK_MODELS = "gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite"
+DEFAULT_FALLBACK_MODELS = "gemini-3.8-flash,gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash"
 # Tempo que um modelo fica de fora antes de ser tentado de novo: 600 s quando
 # estourou a cota diária (ou está indisponível, 404); 60 s quando o 429 é do
 # limite por minuto (ou não diz qual é), que volta logo.
