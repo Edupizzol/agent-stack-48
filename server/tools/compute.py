@@ -339,3 +339,70 @@ async def compute(
     receipts.save(derived_receipt)
 
     return {"result": result_obj, "receipt_ids": [new_receipt_id]}
+
+
+# --- MCP registration -------------------------------------------------------------
+
+
+class _StoreAdapter:
+    """Adapts the real ``ReceiptStore`` (``Receipt`` models) to the dict protocol above."""
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+
+    def get(self, receipt_id: str, /) -> dict[str, Any] | None:
+        from server.receipts.store import ReceiptNotFound
+
+        try:
+            return self._store.get(receipt_id).model_dump(mode="json")
+        except ReceiptNotFound:
+            return None
+
+    def save(self, receipt: dict[str, Any], /) -> None:
+        from pydantic import ValidationError
+
+        from server.receipts.model import Receipt
+
+        try:
+            model = Receipt.model_validate(receipt)
+        except ValidationError as exc:
+            raise ComputeOutputError(f"derived receipt does not match the receipt schema: {exc}") from exc
+        self._store.save(model)
+
+
+def _tool_error(code: str, message: str) -> dict[str, Any]:
+    return {"error": {"code": code, "message": message}}
+
+
+def register(mcp: Any) -> None:
+    from server.receipts.store import get_store
+    from server.tools.sandcovery_client import SandboxError, SandcoveryClient
+
+    async def compute_tool(receipt_ids: list[str], code: str) -> dict[str, Any]:
+        """Run Python over receipt values in an isolated sandbox (sums, % change, ratios).
+
+        The code gets `inputs: dict[str, list[dict]]` (receipt id -> its values, each
+        {"label", "amount", "unit", "period"}) and must assign `result`: one value object
+        or a list of them, e.g. {"label": "NASA change FY2024->FY2025", "amount": 3.2,
+        "unit": "percent", "period": "FY2024-FY2025"}. No network, 10 s timeout.
+
+        Args:
+            receipt_ids: ids of the receipts whose values the code reads (at least one).
+            code: Python source that assigns `result`.
+        """
+        try:
+            return await compute(
+                receipt_ids,
+                code,
+                receipts=_StoreAdapter(get_store()),
+                sandbox=SandcoveryClient(),
+            )
+        except UnknownReceiptError as exc:
+            return _tool_error("not_found", str(exc.args[0]) if exc.args else str(exc))
+        except ComputeError as exc:
+            return _tool_error("bad_params", str(exc))
+        except SandboxError as exc:
+            logger.warning("compute: sandbox failure: %s", exc)
+            return _tool_error("upstream_error", str(exc))
+
+    mcp.tool(name="compute")(compute_tool)
