@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 from collections import OrderedDict, deque
@@ -29,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -124,6 +125,66 @@ class RateLimiter:
     def _prune(self, now: float) -> None:
         for key in [k for k, b in self._hits.items() if not b or b[-1] <= now - self.window]:
             del self._hits[key]
+
+
+class DemoQuota:
+    """Teto global da demo: perguntas que chamam o Gemini, somadas de todos os usuários.
+
+    Existe porque atrás do proxy do BoxLite o IP do cliente não chega ao box (o
+    ``X-Forwarded-For`` é reescrito só com o IP do balanceador do Google), então um
+    limite por IP não separa as pessoas. O que este teto protege é a cota do Gemini.
+    Cada janela é ``(nome, limite, segundos)``; limite <= 0 desliga aquela janela.
+    """
+
+    def __init__(self, windows: list[tuple[str, int, float]], *, clock: Any = time.monotonic) -> None:
+        self.windows = [(name, limit, seconds) for name, limit, seconds in windows]
+        self._clock = clock
+        self._hits: deque[float] = deque()
+        self._longest = max((seconds for _, limit, seconds in self.windows if limit > 0), default=0.0)
+
+    def _used(self, now: float, seconds: float) -> list[float]:
+        return [t for t in self._hits if t > now - seconds]
+
+    def acquire(self) -> float | None:
+        """Conta uma pergunta. Devolve ``None`` se passou, ou os segundos até liberar."""
+        now = self._clock()
+        while self._hits and self._hits[0] <= now - self._longest:
+            self._hits.popleft()
+        wait = 0.0
+        for _name, limit, seconds in self.windows:
+            if limit <= 0:
+                continue
+            used = self._used(now, seconds)
+            if len(used) >= limit:
+                wait = max(wait, used[len(used) - limit] + seconds - now)
+        if wait > 0:
+            return wait
+        self._hits.append(now)
+        return None
+
+    def status(self) -> dict[str, dict[str, int | None]]:
+        now = self._clock()
+        out: dict[str, dict[str, int | None]] = {}
+        for name, limit, seconds in self.windows:
+            used = len(self._used(now, seconds))
+            out[name] = {
+                "limit": limit if limit > 0 else None,
+                "used": used,
+                "remaining": max(limit - used, 0) if limit > 0 else None,
+            }
+        return out
+
+
+BROWSER_COOKIE = "spendproof_browser"
+
+
+def demo_busy_message(wait: float) -> str:
+    minutes = max(math.ceil(wait / 60), 1)
+    when = "1 minuto" if minutes == 1 else f"{minutes} minutos"
+    return (
+        f"A demo está com muita procura agora; tente em {when}. "
+        "Perguntas de exemplo continuam respondendo na hora."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -368,6 +429,18 @@ def create_app(*, cors_origins: str | None = None, web_dir: Path | None = None) 
         "approve": RateLimiter(rate_limit, rate_window),
     }
     application.state.limiters = limiters
+    browser_limiters = {
+        route: RateLimiter(int(_env_float("SPENDPROOF_BROWSER_RATE_LIMIT", 10)), 60)
+        for route in ("ask", "approve")
+    }
+    application.state.browser_limiters = browser_limiters
+    demo_quota = DemoQuota(
+        [
+            ("minute", int(_env_float("SPENDPROOF_DEMO_LIMIT_PER_MINUTE", 6)), 60),
+            ("hour", int(_env_float("SPENDPROOF_DEMO_LIMIT_PER_HOUR", 40)), 3600),
+        ]
+    )
+    application.state.demo_quota = demo_quota
     answer_cache = (
         AnswerCache(_env_float("SPENDPROOF_ANSWER_CACHE_TTL", 6 * 3600))
         if _env_flag("SPENDPROOF_ANSWER_CACHE", True)
@@ -391,6 +464,48 @@ def create_app(*, cors_origins: str | None = None, web_dir: Path | None = None) 
                 f"{rate_window:g} s em /{route}. Tente de novo em {retry} s."
             ),
             headers={"Retry-After": str(retry)},
+        )
+
+    def enforce_browser_limit(request: Request, route: str) -> str | None:
+        """Limite por navegador (cookie). Fácil de burlar; é só uma camada extra.
+
+        Devolve o id novo quando o navegador ainda não tinha cookie, para a rota gravá-lo.
+        """
+        browser = request.cookies.get(BROWSER_COOKIE)
+        new_id = None
+        if not browser or len(browser) > 64:
+            browser = new_id = os.urandom(12).hex()
+        wait = browser_limiters[route].hit(browser)
+        if wait is not None:
+            retry = max(int(wait + 0.999), 1)
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"Muitos pedidos deste navegador: o limite é {browser_limiters[route].limit} por "
+                    f"minuto em /{route}. Tente de novo em {retry} s."
+                ),
+                headers={"Retry-After": str(retry)},
+            )
+        return new_id
+
+    def set_browser_cookie(response: Response, request: Request, browser: str | None) -> None:
+        if browser is None:
+            return
+        secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+        response.set_cookie(
+            BROWSER_COOKIE, browser, max_age=30 * 24 * 3600, httponly=True, samesite="lax", secure=secure
+        )
+
+    def enforce_demo_quota() -> None:
+        """Teto global: chamado só quando a pergunta vai mesmo ao Gemini (cache hit não conta)."""
+        wait = demo_quota.acquire()
+        if wait is None:
+            return
+        log.warning("teto global da demo atingido (tente em %.0fs)", wait)
+        raise HTTPException(
+            status_code=429,
+            detail=demo_busy_message(wait),
+            headers={"Retry-After": str(max(int(wait + 0.999), 1))},
         )
 
     @application.get("/health")
@@ -418,11 +533,15 @@ def create_app(*, cors_origins: str | None = None, web_dir: Path | None = None) 
         result["cache_ttl_seconds"] = health_cache.ttl
         # Mostra a quem pergunta o IP que o rate limit enxerga (para conferir o proxy).
         result["client"] = {"ip": ip, "source": source}
+        # Por requisição, fora do cache: quanto do teto global já foi usado.
+        result["demo_quota"] = demo_quota.status()
         return JSONResponse(result, status_code=200 if result.get("status") == "ok" else 503)
 
     @application.post("/ask")
-    async def ask(body: AskRequest, request: Request) -> dict[str, Any]:
+    async def ask(body: AskRequest, request: Request, response: Response) -> dict[str, Any]:
         enforce_rate_limit(request, "ask")
+        new_browser = enforce_browser_limit(request, "ask")
+        set_browser_cookie(response, request, new_browser)
         question = body.question.strip()
         if not question:
             raise HTTPException(status_code=422, detail="Pergunta vazia.")
@@ -434,6 +553,7 @@ def create_app(*, cors_origins: str | None = None, web_dir: Path | None = None) 
             runs[plan.run_id] = RunRecord(plan=plan, status="pending", valid_tools=hit.valid_tools, cached=hit)
             return {"run_id": plan.run_id, "plan": plan_to_dict(plan), "cached": True}
 
+        enforce_demo_quota()
         try:
             llm = make_llm()
         except RuntimeError as exc:
@@ -470,6 +590,7 @@ def create_app(*, cors_origins: str | None = None, web_dir: Path | None = None) 
         body: ApproveRequest | None = Body(default=None),
     ) -> StreamingResponse:
         enforce_rate_limit(request, "approve")
+        enforce_browser_limit(request, "approve")
         run = runs.get(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' não encontrado.")
@@ -483,10 +604,14 @@ def create_app(*, cors_origins: str | None = None, web_dir: Path | None = None) 
             plan_to_run = run.plan
             edited = False
 
-        run.status = "approved"
-
         if run.cached is not None and not edited:
+            run.status = "approved"
             return _sse_response(_replay_cached(plan_to_run, run.cached))
+        if run.cached is not None:
+            # Plano do cache editado: vai ao Gemini sem ter passado pelo teto no /ask.
+            enforce_demo_quota()
+
+        run.status = "approved"
 
         async def event_stream() -> AsyncIterator[str]:
             saw_done = False
