@@ -87,7 +87,13 @@ def convert_currency(
         result=result,
         stdout="",
         values=[
-            Value(label=f"{value_label} (in {to_unit})", amount=amount, unit=to_unit, period=value.period)
+            Value(
+                label=f"{value_label} (in {to_unit})",
+                amount=amount,
+                unit=to_unit,
+                period=value.period,
+                metric=value.metric,
+            )
         ],
     )
     store.save(fx_receipt)

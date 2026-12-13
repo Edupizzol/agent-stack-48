@@ -72,7 +72,12 @@ def _run(call: Callable[[], tuple[dict, list[Receipt]]]) -> dict[str, Any]:
 
 
 def search_spending(
-    country: str, query: str, fiscal_year: int, agency: str | None = None, limit: int = DEFAULT_LIMIT
+    country: str,
+    query: str,
+    fiscal_year: int,
+    agency: str | None = None,
+    limit: int = DEFAULT_LIMIT,
+    metric: str | None = None,
 ) -> dict[str, Any]:
     """Find the largest awards (US: contracts) or expenses (BR) matching a keyword in one fiscal year.
 
@@ -84,38 +89,48 @@ def search_spending(
         agency: optional agency/órgão to restrict to: full name, abbreviation ("NASA", "DOD")
             or code ("080").
         limit: number of items to return, 1 to 50 (default 10).
+        metric: optional spending stage. US: "obligated" (committed, default) or "outlay"
+            (actually paid out). BR: "pago" (paid, default), "empenhado" (committed) or
+            "liquidado" (delivery checked, payment due).
 
-    Returns {"result": {"total_amount", "unit", "period", "items": [{"id", "recipient",
-    "amount", "description", "url"}]}, "receipt_ids": [...]}. total_amount is the sum of
-    the returned items. Cite each number with its receipt id, e.g. "$2.9B [rcpt_1a2b3c4d]".
+    Returns {"result": {"total_amount", "metric", "unit", "period", "items": [{"id",
+    "recipient", "amount", "description", "url"}]}, "receipt_ids": [...]}. Every amount is
+    in `metric`. US total_amount is the sum of the returned items; BR is the sum of all
+    matching rows. Cite each number with its receipt id, e.g. "$2.9B [rcpt_1a2b3c4d]".
     On failure returns {"error": {"code", "message"}}.
     """
 
     def call():
         lim = _check_limit(limit)
-        return get_adapter(country).search_spending(query=query, fiscal_year=fiscal_year, agency=agency, limit=lim)
+        return get_adapter(country).search_spending(
+            query=query, fiscal_year=fiscal_year, agency=agency, limit=lim, metric=metric
+        )
 
     return _run(call)
 
 
-def agency_summary(country: str, agency: str, fiscal_year: int) -> dict[str, Any]:
-    """Total amount obligated by one government agency (US) or órgão (BR) in a fiscal year.
+def agency_summary(country: str, agency: str, fiscal_year: int, metric: str | None = None) -> dict[str, Any]:
+    """Total of one spending metric for one government agency (US) or órgão (BR) in a fiscal year.
 
     Args:
         country: "US" (USAspending.gov, USD, fiscal year Oct-Sep) or "BR" (Portal da
             Transparência, BRL, calendar year).
         agency: full name, abbreviation ("NASA", "DOD", "HHS") or code ("080").
         fiscal_year: year as an integer, e.g. 2025.
+        metric: optional spending stage. US: "obligated" (committed, default) or "outlay"
+            (actually paid out). BR: "pago" (paid, default), "empenhado" (committed) or
+            "liquidado" (delivery checked, payment due). Call once per metric.
 
-    Returns {"result": {"agency_name", "agency_code", "obligated_amount", "unit", "period"},
-    "receipt_ids": [...]}. The receipt also lists the amount per award category
-    (contracts, grants, loans...). Cite the number with its receipt id.
+    Returns {"result": {"agency_name", "agency_code", "amount", "metric", "unit", "period"},
+    "receipt_ids": [...]}; `amount` is in `metric` (a deprecated `<metric>_amount` copy is also
+    returned). For the US the receipt has both the obligated and the outlay total.
+    Cite the number with its receipt id and say its metric.
     On failure returns {"error": {"code", "message"}}; "not_found" means the agency name
     did not match, "bad_params" with "ambiguous" lists candidate agencies.
     """
 
     def call():
-        return get_adapter(country).agency_summary(agency=agency, fiscal_year=fiscal_year)
+        return get_adapter(country).agency_summary(agency=agency, fiscal_year=fiscal_year, metric=metric)
 
     return _run(call)
 
@@ -126,6 +141,7 @@ def top_recipients(
     agency: str | None = None,
     query: str | None = None,
     limit: int = DEFAULT_LIMIT,
+    metric: str | None = None,
 ) -> dict[str, Any]:
     """Largest recipients (companies, universities, states...) of government money in a fiscal year.
 
@@ -136,15 +152,19 @@ def top_recipients(
         agency: optional agency/órgão filter: full name, abbreviation ("NASA") or code ("080").
         query: optional keyword filter, at least 3 characters.
         limit: number of recipients to return, 1 to 50 (default 10).
+        metric: optional spending stage. US: only "obligated" (default). BR: "pago" (default),
+            "empenhado" or "liquidado".
 
-    Returns {"result": {"recipients": [{"name", "amount"}], "unit", "period"},
+    Returns {"result": {"recipients": [{"name", "amount"}], "metric", "unit", "period"},
     "receipt_ids": [...]}, sorted by amount, largest first. Cite each number with its
     receipt id. On failure returns {"error": {"code", "message"}}.
     """
 
     def call():
         lim = _check_limit(limit)
-        return get_adapter(country).top_recipients(fiscal_year=fiscal_year, agency=agency, query=query, limit=lim)
+        return get_adapter(country).top_recipients(
+            fiscal_year=fiscal_year, agency=agency, query=query, limit=lim, metric=metric
+        )
 
     return _run(call)
 

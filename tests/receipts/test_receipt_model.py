@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from server.receipts.model import (
@@ -17,10 +17,11 @@ from server.receipts.model import (
     new_receipt_id,
     sha256_bytes,
 )
+from tests.schema_check import format_checker
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = json.loads((ROOT / "contracts" / "receipt.schema.json").read_text())
-VALIDATOR = Draft202012Validator(SCHEMA, format_checker=FormatChecker())
+VALIDATOR = Draft202012Validator(SCHEMA, format_checker=format_checker())
 EXAMPLES = sorted((ROOT / "contracts" / "examples").glob("*.json"))
 
 
@@ -185,3 +186,28 @@ def test_derived_inputs_must_be_receipt_ids():
         _derived(inputs=["not-an-id"])
     with pytest.raises(ValidationError):
         _derived(inputs=[])
+
+
+# ---- metric (issue #36) ----------------------------------------------------
+
+
+def test_value_metric_is_kept_in_json():
+    r = _source(values=[Value(label="t", amount=1.0, unit="USD", period="FY2025", metric="outlay")])
+    data = json.loads(r.model_dump_json())
+    assert data["values"][0]["metric"] == "outlay"
+    VALIDATOR.validate(data)
+    assert Receipt.model_validate(data).values[0].metric == "outlay"
+
+
+def test_value_without_metric_omits_the_key():
+    # The schema has no null for metric, so an unknown metric is left out.
+    r = _source()
+    data = json.loads(r.model_dump_json())
+    assert "metric" not in data["values"][0]
+    assert "metric" not in r.model_dump(mode="json")["values"][0]
+    VALIDATOR.validate(data)
+
+
+def test_value_rejects_unknown_metric():
+    with pytest.raises(ValidationError):
+        Value(label="t", amount=1.0, unit="USD", period="FY2025", metric="spent")

@@ -42,7 +42,11 @@
         "label": { "type": "string", "minLength": 1 },
         "amount": { "type": "number" },
         "unit": { "enum": ["USD", "BRL", "percent", "BRL_per_USD"] },
-        "period": { "type": "string", "minLength": 1 }
+        "period": { "type": "string", "minLength": 1 },
+        "metric": {
+          "description": "Optional. Which spending stage the amount measures: obligated/outlay (US), empenhado/liquidado/pago (BR). Absent for values that are not a spending amount (exchange rates, some computed values).",
+          "enum": ["obligated", "outlay", "empenhado", "liquidado", "pago"]
+        }
       }
     },
     "derived": {

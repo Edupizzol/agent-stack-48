@@ -9,17 +9,19 @@ from pathlib import Path
 
 import httpx
 import pytest
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import Draft202012Validator
 
 from server.adapters import transparencia
 from server.adapters.base import AdapterError, BadParams, NotFound, SpendingAdapter, UpstreamError
 from server.adapters.transparencia import TransparenciaAdapter, parse_brl
+from server.receipts.model import canonical_sha256
+from tests.schema_check import format_checker
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures" / "transparencia"
 VALIDATOR = Draft202012Validator(
     json.loads((ROOT / "contracts" / "receipt.schema.json").read_text()),
-    format_checker=FormatChecker(),
+    format_checker=format_checker(),
 )
 
 MCTI_TOTAL = 5_432_109_876.54 + 2_345_678_901.23 + 187_654_321.00 + 0.05
@@ -140,16 +142,18 @@ def test_missing_key_raises_bad_params(monkeypatch):
 
 def test_agency_summary_by_sigla(fake):
     api = fake([(page1, fixture("despesas_por_orgao_24000_2025.json"))])
-    result, receipts = adapter().agency_summary(agency="MCTI", fiscal_year=2025)
+    result, receipts = adapter().agency_summary(agency="MCTI", fiscal_year=2025, metric="empenhado")
 
     assert result == {
         "agency_name": "Ministério da Ciência, Tecnologia e Inovação",
         "agency_code": "24000",
-        "obligated_amount": pytest.approx(MCTI_TOTAL),
+        "amount": pytest.approx(MCTI_TOTAL),
+        "metric": "empenhado",
         "unit": "BRL",
         "period": "2025",
+        "empenhado_amount": pytest.approx(MCTI_TOTAL),
     }
-    assert result["obligated_amount"] == round(MCTI_TOTAL, 2)
+    assert result["amount"] == round(MCTI_TOTAL, 2)
 
     # One call: no lookup for a known sigla; key in the header, not the URL.
     assert len(api.calls) == 1
@@ -166,9 +170,9 @@ def test_agency_summary_by_sigla(fake):
     assert r.public_url == "https://portaldatransparencia.gov.br/orgaos/24000"
     assert "test-key" not in (r.request_url or "")
     assert r.response_sha256 == hashlib.sha256(fixture("despesas_por_orgao_24000_2025.json")).hexdigest()
-    assert r.values[0].label == "obligated_amount"
-    assert r.values[0].amount == result["obligated_amount"]
-    assert all(v.unit == "BRL" and v.period == "2025" for v in r.values)
+    assert r.values[0].label == "empenhado_amount"
+    assert r.values[0].amount == result["amount"]
+    assert all(v.unit == "BRL" and v.period == "2025" and v.metric == "empenhado" for v in r.values)
 
 
 def test_receipt_validates_against_schema(fake):
@@ -219,8 +223,8 @@ def test_unknown_agency_code_is_not_found(fake):
 
 def test_pagination_adds_derived_total(fake):
     row = json.loads(fixture("despesas_por_orgao_24000_2025.json"))[1]
-    full = json.dumps([{**row, "empenhado": "1.000,10"}] * transparencia.PAGE_SIZE).encode()
-    last = json.dumps([{**row, "empenhado": "2,00"}]).encode()
+    full = json.dumps([{**row, "pago": "1.000,10"}] * transparencia.PAGE_SIZE).encode()
+    last = json.dumps([{**row, "pago": "2,00"}]).encode()
     api = fake(
         [
             (lambda p, q: q.get("pagina") == 1, full),
@@ -230,11 +234,16 @@ def test_pagination_adds_derived_total(fake):
     result, receipts = adapter().agency_summary(agency="24000", fiscal_year=2025)
 
     assert len(api.calls) == 2
-    assert result["obligated_amount"] == round(1000.10 * transparencia.PAGE_SIZE + 2.00, 2)
+    assert result["amount"] == round(1000.10 * transparencia.PAGE_SIZE + 2.00, 2)
+    assert result["metric"] == "pago"
     derived, *sources = receipts
     assert derived.kind == "derived" and derived.source == "spendproof"
     assert derived.derived.inputs == [r.id for r in sources]
-    assert derived.values[0].amount == result["obligated_amount"]
+    assert derived.values[0].amount == result["amount"]
+    assert derived.values[0].metric == "pago"
+    # Rule 7: a spendproof derived receipt hashes the canonical JSON of its excerpt.
+    assert derived.response_sha256 == canonical_sha256(derived.excerpt)
+    assert derived.excerpt["metric"] == "pago"
     assert [s.response_sha256 for s in sources] == [
         hashlib.sha256(full).hexdigest(),
         hashlib.sha256(last).hexdigest(),
@@ -268,7 +277,7 @@ def test_bad_year(fake, year):
 def test_search_by_funcao(fake):
     api = fake([(page1, fixture("despesas_por_funcional_19_2025.json"))])
     result, receipts = adapter().search_spending(
-        query="ciencia e tecnologia", fiscal_year=2025, agency=None, limit=1
+        query="ciencia e tecnologia", fiscal_year=2025, agency=None, limit=1, metric="empenhado"
     )
     assert api.calls[0]["url"].endswith("/despesas/por-funcional-programatica")
     assert api.calls[0]["params"] == {"ano": 2025, "funcao": "19", "pagina": 1}
@@ -282,7 +291,9 @@ def test_search_by_funcao(fake):
 
 def test_search_with_agency_filters_rows(fake):
     fake([(page1, fixture("despesas_por_orgao_24000_2025.json"))])
-    result, _ = adapter().search_spending(query="espacial", fiscal_year=2025, agency="MCTI", limit=10)
+    result, _ = adapter().search_spending(
+        query="espacial", fiscal_year=2025, agency="MCTI", limit=10, metric="empenhado"
+    )
     assert [i["recipient"] for i in result["items"]] == ["Agência Espacial Brasileira"]
     assert result["total_amount"] == 187654321.00
 
@@ -295,7 +306,9 @@ def test_search_unknown_query_is_not_found(fake):
 
 def test_top_recipients_sorted(fake):
     fake([(page1, fixture("despesas_por_orgao_24000_2025.json"))])
-    result, receipts = adapter().top_recipients(fiscal_year=2025, agency="24000", query=None, limit=2)
+    result, receipts = adapter().top_recipients(
+        fiscal_year=2025, agency="24000", query=None, limit=2, metric="empenhado"
+    )
     assert [r["amount"] for r in result["recipients"]] == [5432109876.54, 2345678901.23]
     assert result["unit"] == "BRL"
     assert len(receipts) == 1
@@ -320,3 +333,87 @@ def test_throttle_spaces_calls(fake, monkeypatch):
     a.agency_summary(agency="24000", fiscal_year=2025)
     a.agency_summary(agency="24000", fiscal_year=2025)
     assert sleeps == [pytest.approx(0.7)]
+
+
+# ------------------------------------------------------------- metrics (A9)
+
+MCTI_PAGO = 4_210_987_654.32 + 2_050_000_000.10 + 149_999_999.99 + 0.00
+MCTI_LIQUIDADO = 4_321_098_765.43 + 2_100_000_000.00 + 150_000_000.00 + 0.00
+
+
+@pytest.mark.parametrize(
+    ("metric", "expected"),
+    [(None, MCTI_PAGO), ("pago", MCTI_PAGO), ("liquidado", MCTI_LIQUIDADO), ("empenhado", MCTI_TOTAL)],
+)
+def test_agency_summary_metric(fake, metric, expected):
+    fake([(page1, fixture("despesas_por_orgao_24000_2025.json"))])
+    result, receipts = adapter().agency_summary(agency="MCTI", fiscal_year=2025, metric=metric)
+    want = metric or "pago"  # default for Brazil
+    assert result["metric"] == want
+    assert result["amount"] == round(expected, 2)
+    assert result[f"{want}_amount"] == result["amount"]
+    assert "obligated_amount" not in result
+    (r,) = receipts
+    assert r.values[0].label == f"{want}_amount" and r.values[0].amount == result["amount"]
+    assert {v.metric for v in r.values} == {want}
+    dumped = json.loads(r.model_dump_json())
+    assert all(v["metric"] == want for v in dumped["values"])
+    VALIDATOR.validate(dumped)
+
+
+@pytest.mark.parametrize("metric", ["obligated", "outlay", "spent", "", 3])
+def test_unknown_metric_is_bad_params(fake, metric):
+    api = fake([(page1, fixture("despesas_por_orgao_24000_2025.json"))])
+    for call in (
+        lambda: adapter().agency_summary(agency="MCTI", fiscal_year=2025, metric=metric),
+        lambda: adapter().search_spending(query="saude", fiscal_year=2025, agency=None, limit=5, metric=metric),
+        lambda: adapter().top_recipients(fiscal_year=2025, agency="MCTI", query=None, limit=5, metric=metric),
+    ):
+        with pytest.raises(BadParams, match="metric"):
+            call()
+    assert api.calls == []  # refused before any HTTP call
+
+
+def test_metric_is_case_insensitive(fake):
+    fake([(page1, fixture("despesas_por_orgao_24000_2025.json"))])
+    result, _ = adapter().agency_summary(agency="MCTI", fiscal_year=2025, metric="Liquidado")
+    assert result["metric"] == "liquidado"
+
+
+def test_search_by_funcao_metric(fake):
+    fake([(page1, fixture("despesas_por_funcional_19_2025.json"))])
+    result, receipts = adapter().search_spending(
+        query="19", fiscal_year=2025, agency=None, limit=5, metric="liquidado"
+    )
+    assert result["metric"] == "liquidado"
+    assert [i["amount"] for i in result["items"]] == [90_000_000.00, 1_000_000.00]
+    assert result["total_amount"] == 91_000_000.00
+    assert receipts[0].values[0].label == "total_amount"
+    assert all(v.metric == "liquidado" for v in receipts[0].values)
+
+
+def test_search_by_orgao_default_is_pago(fake):
+    fake([(page1, fixture("despesas_por_orgao_24000_2025.json"))])
+    result, _ = adapter().search_spending(query="espacial", fiscal_year=2025, agency="MCTI", limit=10)
+    assert result["metric"] == "pago"
+    assert result["items"][0]["amount"] == 149_999_999.99
+    assert result["items"][0]["description"].startswith("Pago por Agência Espacial")
+
+
+def test_top_recipients_metric(fake):
+    fake([(page1, fixture("despesas_por_orgao_24000_2025.json"))])
+    result, receipts = adapter().top_recipients(fiscal_year=2025, agency="24000", query=None, limit=2)
+    assert result["metric"] == "pago"
+    assert [r["amount"] for r in result["recipients"]] == [4_210_987_654.32, 2_050_000_000.10]
+    assert all(v.metric == "pago" for v in receipts[0].values)
+
+
+def test_ministerio_da_saude_empenhado_differs_from_pago(fake):
+    # Issue #36 done criterion, with an illustrative fixture (no API key in CI).
+    fake([(page1, fixture("despesas_por_orgao_36000_2025.json"))])
+    empenhado, _ = adapter().agency_summary(agency="MS", fiscal_year=2025, metric="empenhado")
+    pago, _ = adapter().agency_summary(agency="MS", fiscal_year=2025, metric="pago")
+    assert empenhado["agency_code"] == pago["agency_code"] == "36000"
+    assert empenhado["amount"] == round(231_456_789_012.34 + 8_765_432_109.87 + 1_234_567_890.12, 2)
+    assert pago["amount"] == round(205_987_654_321.09 + 7_987_654_321.00 + 1_050_000_000.50, 2)
+    assert empenhado["amount"] != pago["amount"]

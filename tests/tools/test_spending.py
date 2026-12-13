@@ -14,11 +14,35 @@ def _offline(fake_http, tmp_store):
 def test_agency_summary_envelope(tmp_store, receipt_validator):
     out = agency_summary("US", "NASA", 2025)
     assert set(out) == {"result", "receipt_ids"}
-    assert out["result"]["obligated_amount"] == 22647329829.62
+    assert out["result"]["amount"] == 28773421746.59
+    assert out["result"]["metric"] == "obligated"
     (rid,) = out["receipt_ids"]
     saved = tmp_store.get(rid)
     receipt_validator.validate(saved.model_dump(mode="json"))
-    assert saved.values[0].amount == out["result"]["obligated_amount"]
+    assert saved.values[0].amount == out["result"]["amount"]
+    assert saved.values[0].metric == "obligated"
+
+
+def test_metric_is_passed_to_the_adapter(tmp_store):
+    out = agency_summary("US", "NASA", 2025, metric="outlay")
+    assert out["result"]["metric"] == "outlay"
+    assert out["result"]["amount"] == 26820529908.4
+    assert search_spending("US", "satellite", 2025, agency="NASA", limit=3, metric="outlay")["result"]["metric"] == "outlay"
+
+
+@pytest.mark.parametrize(
+    ("call", "metric"),
+    [
+        (lambda m: agency_summary("US", "NASA", 2025, metric=m), "pago"),
+        (lambda m: search_spending("US", "satellite", 2025, metric=m), "liquidado"),
+        (lambda m: top_recipients("US", 2025, metric=m), "outlay"),
+    ],
+)
+def test_unavailable_metric_is_bad_params_envelope(call, metric):
+    out = call(metric)
+    assert out["error"]["code"] == "bad_params"
+    assert metric in out["error"]["message"]
+    assert "receipt_ids" not in out
 
 
 def test_country_is_case_insensitive():
