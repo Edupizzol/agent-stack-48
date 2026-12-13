@@ -69,6 +69,50 @@ def _cache_enabled(use_cache: bool | None) -> bool:
     return os.environ.get("SPENDPROOF_HTTP_CACHE", "0") == "1"
 
 
+DEFAULT_CACHE_TTL_SECONDS = 6 * 3600
+
+
+def _cache_ttl() -> float:
+    """Validade do cache em segundos (SPENDPROOF_HTTP_CACHE_TTL, padrão 6 h; 0 = não expira)."""
+    raw = os.environ.get("SPENDPROOF_HTTP_CACHE_TTL", "").strip()
+    try:
+        return float(raw) if raw else DEFAULT_CACHE_TTL_SECONDS
+    except ValueError:
+        return DEFAULT_CACHE_TTL_SECONDS
+
+
+def _cache_fresh(path: Path) -> bool:
+    try:
+        age = time.time() - path.stat().st_mtime
+    except OSError:
+        return False
+    ttl = _cache_ttl()
+    return ttl <= 0 or age <= ttl
+
+
+def _cache_write(path: Path, data: bytes) -> None:
+    """Grava atomicamente: pedidos simultâneos nunca leem um arquivo pela metade."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _request_url(method: str, url: str, params: dict | None) -> str:
+    try:
+        return str(httpx.Request(method, url, params=params).url)
+    except Exception:  # noqa: BLE001 - só serve para o recibo
+        return url
+
+
+def _timeout_message(url: str, timeout: float) -> str:
+    host = httpx.URL(url).host or url
+    return (
+        f"A fonte de dados {host} não respondeu em {timeout:g} s. "
+        "Ela pode estar lenta ou fora do ar; tente de novo em instantes."
+    )
+
+
 def _cache_key(method: str, url: str, params: dict | None, body: Any) -> str:
     payload = json.dumps(
         {"m": method, "u": url, "p": params or {}, "b": body}, sort_keys=True, default=str
@@ -90,21 +134,38 @@ def http_request(
     """HTTP call with retry/backoff and an optional on-disk cache of raw bytes.
 
     The cache is off unless SPENDPROOF_HTTP_CACHE=1 (or use_cache=True). It exists
-    so the demo does not depend on the network. Raw bytes are cached, so the
-    receipt hash stays identical.
+    so the demo does not depend on the network and repeated questions do not hit
+    the public APIs again. Raw bytes are cached, so the receipt hash stays
+    identical. Entries expire after SPENDPROOF_HTTP_CACHE_TTL seconds (default
+    6 h; 0 = never). A timeout is retried once, then raised as UpstreamError with
+    a message fit for the end user.
     """
     path = _cache_dir() / f"{_cache_key(method, url, params, json_body)}.bin"
     cache = _cache_enabled(use_cache)
-    if cache and path.exists():
-        return HttpResult(method, url, params or {}, json_body, 200, path.read_bytes(), True)
+    if cache and path.exists() and _cache_fresh(path):
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            raw = None
+        if raw is not None:
+            return HttpResult(
+                method, _request_url(method, url, params), params or {}, json_body, 200, raw, True
+            )
 
     hdrs = {"User-Agent": USER_AGENT, "Accept": "application/json", **(headers or {})}
     last_exc: Exception | None = None
+    timeouts = 0
     for attempt in range(retries):
         try:
             resp = httpx.request(
                 method, url, params=params, json=json_body, headers=hdrs, timeout=timeout
             )
+        except httpx.TimeoutException as exc:
+            # Esperar o timeout 3 vezes deixaria o usuário minutos parado.
+            timeouts += 1
+            last_exc = exc
+            if timeouts >= 2:
+                raise UpstreamError(_timeout_message(url, timeout)) from exc
         except httpx.HTTPError as exc:
             last_exc = exc
         else:
@@ -118,8 +179,10 @@ def http_request(
                 last_exc = UpstreamError(f"{url} returned {resp.status_code}")
             else:
                 if cache:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(resp.content)
+                    try:
+                        _cache_write(path, resp.content)
+                    except OSError:
+                        pass  # cache é só otimização; nunca derruba a resposta
                 return HttpResult(
                     method, str(resp.request.url), params or {}, json_body, resp.status_code, resp.content
                 )
@@ -127,6 +190,8 @@ def http_request(
             time.sleep(2**attempt)
     if isinstance(last_exc, AdapterError):
         raise last_exc
+    if isinstance(last_exc, httpx.TimeoutException):
+        raise UpstreamError(_timeout_message(url, timeout)) from last_exc
     raise UpstreamError(f"{url} failed after {retries} attempts: {last_exc}")
 
 

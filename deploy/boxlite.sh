@@ -52,7 +52,16 @@ make_envfile() {  # <saida> <public_base_url>
         echo "SPENDPROOF_PUBLIC_BASE_URL=${base_url}"
         echo "SPENDPROOF_MCP_URL=http://127.0.0.1:8000/mcp"
         echo "SPENDPROOF_DB_PATH=${REMOTE_DIR}/data/receipts.db"
-        echo "SPENDPROOF_HTTP_CACHE=0"
+        # Cache das APIs públicas (USAspending, Portal, PTAX) com TTL: a demo repete
+        # as mesmas perguntas e o recibo continua com o mesmo response_sha256.
+        echo "SPENDPROOF_HTTP_CACHE=1"
+        echo "SPENDPROOF_HTTP_CACHE_TTL=21600"
+        # Um proxy (o do BoxLite) na frente: o IP real é o último do X-Forwarded-For.
+        echo "SPENDPROOF_TRUSTED_PROXY_HOPS=1"
+        # Limite por IP mais folgado no box (o padrão do código é 10) enquanto não
+        # se confirma que o proxy do BoxLite manda X-Forwarded-For: sem ele, todos
+        # os usuários dividem o mesmo limite. Confira em /health/deep (campo client).
+        echo "SPENDPROOF_RATE_LIMIT=30"
         echo "PORT=8080"
         # O proxy do BoxLite já responde CORS; a app não pode repetir o cabeçalho.
         echo "SPENDPROOF_CORS_ORIGINS=off"

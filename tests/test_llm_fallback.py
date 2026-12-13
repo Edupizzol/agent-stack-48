@@ -95,3 +95,51 @@ def test_400_no_modelo_principal_e_erro_de_verdade(monkeypatch: pytest.MonkeyPat
 
 async def _no_sleep(_: float) -> None:
     return None
+
+
+# --- A12 (#38, item 7): descanso conforme o tipo de limite --------------------
+
+
+def _err_msg(code: int, message: str) -> errors.APIError:
+    return errors.APIError(code, {"error": {"code": code, "message": message, "status": "RESOURCE_EXHAUSTED"}})
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (_err_msg(429, "Quota exceeded: requests per minute per model"), 60),
+        (_err_msg(429, "quotaId: GenerateRequestsPerMinutePerProjectPerModel-FreeTier"), 60),
+        (_err_msg(429, "Quota exceeded: requests per day per model"), 600),
+        (_err_msg(429, "quotaId: GenerateRequestsPerDayPerProjectPerModel-FreeTier"), 600),
+        (_err_msg(429, "Resource exhausted"), 60),  # sem detalhe: volta logo
+        (_err(404), 600),
+    ],
+)
+def test_descanso_depende_do_tipo_de_limite(monkeypatch: pytest.MonkeyPatch, exc: Exception, expected: int) -> None:
+    monkeypatch.setattr(llm_mod.time, "monotonic", lambda: 1000.0)
+    llm, _ = _llm(monkeypatch, {"m1": [exc], "m2": [_ok()]})
+    _run(llm)
+    assert llm_mod._COOLDOWN_UNTIL["m1"] == 1000.0 + expected
+
+
+def test_limite_por_minuto_volta_depois_de_60s(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(llm_mod.time, "monotonic", lambda: now[0])
+    llm, fake = _llm(
+        monkeypatch,
+        {"m1": [_err_msg(429, "limit per minute"), _ok("m1 de volta")], "m2": [_ok("m2"), _ok("m2 de novo")]},
+    )
+    assert _run(llm).text == "m2"
+    now[0] += 30
+    assert _run(llm).text == "m2 de novo"  # ainda em descanso
+    now[0] += 31
+    assert _run(llm).text == "m1 de volta"
+    assert [c[0] for c in fake.calls] == ["m1", "m2", "m2", "m1"]
+
+
+def test_cooldown_por_minuto_configuravel(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_MINUTE_COOLDOWN_SECONDS", "15")
+    monkeypatch.setattr(llm_mod.time, "monotonic", lambda: 0.0)
+    llm, _ = _llm(monkeypatch, {"m1": [_err_msg(429, "per minute")], "m2": [_ok()]})
+    _run(llm)
+    assert llm_mod._COOLDOWN_UNTIL["m1"] == 15.0

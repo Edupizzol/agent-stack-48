@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
@@ -20,8 +21,15 @@ DEFAULT_MODEL = "gemini-3.8-flash"
 # Modelos tentados, em ordem, quando o anterior estoura a cota (429) ou falha.
 # No Free Tier a cota é por modelo, então cada um tem o seu limite diário.
 DEFAULT_FALLBACK_MODELS = "gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite"
-# Tempo que um modelo que estourou a cota fica de fora antes de ser tentado de novo.
+# Tempo que um modelo fica de fora antes de ser tentado de novo: 600 s quando
+# estourou a cota diária (ou está indisponível, 404); 60 s quando o 429 é do
+# limite por minuto (ou não diz qual é), que volta logo.
 DEFAULT_COOLDOWN_SECONDS = 600
+DEFAULT_MINUTE_COOLDOWN_SECONDS = 60
+# Tempo máximo de uma chamada ao Gemini, em segundos.
+DEFAULT_TIMEOUT_SECONDS = 60
+
+_PER_DAY_RE = re.compile(r"per[\s_-]*day", re.IGNORECASE)
 
 # Compartilhado entre instâncias: no backend cada requisição cria um GeminiLLM,
 # e não faz sentido redescobrir a cada pergunta que um modelo está sem cota.
@@ -91,6 +99,12 @@ class GeminiLLM:
         fallbacks = os.environ.get("GEMINI_FALLBACK_MODELS", DEFAULT_FALLBACK_MODELS)
         self.models = list(dict.fromkeys([self.model, *(m.strip() for m in fallbacks.split(",") if m.strip())]))
         self.cooldown_seconds = int(os.environ.get("GEMINI_COOLDOWN_SECONDS", DEFAULT_COOLDOWN_SECONDS))
+        self.minute_cooldown_seconds = int(
+            os.environ.get("GEMINI_MINUTE_COOLDOWN_SECONDS", DEFAULT_MINUTE_COOLDOWN_SECONDS)
+        )
+        timeout_s = float(os.environ.get("GEMINI_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS))
+        # O SDK recebe o timeout em milissegundos.
+        http_options = genai.types.HttpOptions(timeout=int(timeout_s * 1000)) if timeout_s > 0 else None
         self.last_model: str | None = None
         # Vertex AI (GOOGLE_GENAI_USE_VERTEXAI=true): usa as credenciais do gcloud
         # (ADC) e o projeto em GOOGLE_CLOUD_PROJECT, sem o limite diário do Free Tier
@@ -100,12 +114,14 @@ class GeminiLLM:
             if not project:
                 raise RuntimeError("GOOGLE_CLOUD_PROJECT não definido (necessário para o Vertex AI).")
             location = os.environ.get("GOOGLE_CLOUD_LOCATION") or "global"
-            self._client = genai.Client(vertexai=True, project=project, location=location)
+            self._client = genai.Client(
+                vertexai=True, project=project, location=location, http_options=http_options
+            )
             return
         key = api_key or os.environ.get("GEMINI_API_KEY")
         if not key:
             raise RuntimeError("GEMINI_API_KEY não definida (coloque no .env ou no ambiente).")
-        self._client = genai.Client(api_key=key)
+        self._client = genai.Client(api_key=key, http_options=http_options)
 
     @staticmethod
     def _to_content(message: Message, *, use_raw: bool = True) -> Any:
@@ -161,6 +177,19 @@ class GeminiLLM:
         ]
         return LLMResponse(text=text, function_calls=calls, raw=content)
 
+    def _cooldown_for(self, exc: Exception) -> int:
+        """Descanso de um modelo após 429/404.
+
+        Só o limite diário ("per day", ex.: ``GenerateRequestsPerDayPerProjectPerModel``)
+        e o 404 mantêm ``cooldown_seconds``; o 429 por minuto (ou sem detalhe) tira o
+        modelo por ``minute_cooldown_seconds``.
+        """
+        if getattr(exc, "code", None) != 429:
+            return self.cooldown_seconds
+        if _PER_DAY_RE.search(str(exc)):
+            return self.cooldown_seconds
+        return self.minute_cooldown_seconds
+
     def _candidate_models(self) -> list[str]:
         """Modelos fora do descanso, na ordem. Se todos estão de fora, tenta todos."""
         now = time.monotonic()
@@ -170,7 +199,7 @@ class GeminiLLM:
     async def _generate_with_fallback(self, messages: list[Message], config: Any) -> Any:
         """Chama o Gemini trocando de modelo quando um estoura a cota.
 
-        - 429 (cota): o modelo fica em descanso por ``cooldown_seconds`` e passa
+        - 429 (cota): o modelo fica em descanso (ver ``_cooldown_for``) e passa
           na hora para o próximo, sem esperar (esperar não adianta com cota diária).
         - 404 (modelo indisponível): mesmo tratamento.
         - 5xx: uma nova tentativa rápida no mesmo modelo, depois o próximo.
@@ -200,8 +229,12 @@ class GeminiLLM:
                     last_exc = exc
                     code = exc.code or 0
                     if code in (429, 404):
-                        _COOLDOWN_UNTIL[model] = time.monotonic() + self.cooldown_seconds
-                        log.warning("Gemini: %s sem cota/indisponível (%s); tentando o próximo", model, code)
+                        pause = self._cooldown_for(exc)
+                        _COOLDOWN_UNTIL[model] = time.monotonic() + pause
+                        log.warning(
+                            "Gemini: %s sem cota/indisponível (%s); fora por %ss; tentando o próximo",
+                            model, code, pause,
+                        )
                         break
                     if code >= 500 and attempt == 0:
                         await asyncio.sleep(1)

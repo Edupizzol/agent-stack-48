@@ -145,6 +145,19 @@
         message: detail || "The requested run_id was not found on the server.",
       };
     }
+    if (status === 429) {
+      const retry = response.headers.get("retry-after");
+      return {
+        title: "Too many requests (HTTP 429)",
+        message: (detail || "The demo is busy.") + (retry && !detail ? ` Try again in ${retry} s.` : ""),
+      };
+    }
+    if (status === 504) {
+      return {
+        title: "Timed out (HTTP 504)",
+        message: detail || "An upstream service took too long to respond.",
+      };
+    }
     if (status === 409) {
       return {
         title: "Run already finalized (HTTP 409)",
@@ -560,6 +573,16 @@
       if (trimmed) {
         answerBody.appendChild(renderRichParagraph(trimmed, items));
       }
+    }
+
+    if (state.answerData.cached) {
+      // Same question answered and fully verified recently: served from the cache,
+      // pointing to the same receipts, without calling the model again.
+      const note = document.createElement("p");
+      note.className = "answer-cache-note";
+      const when = state.answerData.cached_at ? ` (${state.answerData.cached_at})` : "";
+      note.textContent = `Cached answer${when}: same receipts, no new model call.`;
+      answerBody.appendChild(note);
     }
 
     if (state.verificationData) {
