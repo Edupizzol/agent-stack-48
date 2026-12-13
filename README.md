@@ -140,6 +140,19 @@ In the agent loop (`agent/core.py`), `verify_answer` is mandatory before emittin
 
 When an answer requires derived math (sums, percent changes, ratios), the agent calls `compute` with input `receipt_ids` and Python code. Untrusted code is **never** executed locally: `server/tools/compute.py` uploads `inputs.json`, `script.py`, and a wrapper runner to an ephemeral [Sandcovery](https://www.sandcovery.com) sandbox via `server/tools/sandcovery_client.py`. No host environment variables are forwarded, Python sockets are blocked inside the runner, code size is capped at 8 KB, execution times out at 10 s, stdout is capped at 64 KB, and the sandbox is always destroyed in a `finally` block.
 
+### Discovering external tools on Wellknown (suggestion only)
+
+Some questions need data SpendProof does not have, such as "How did US inflation affect NASA's FY2025 budget?". The planner lists that gap in `missing_capabilities`, and after `verify_answer` the agent asks the Wellknown index for MCP servers that might cover it (`resolve_agent` and `check_status` on `https://wellknown.network/mcp`, plus `GET /api/v1/agents/{handle}/tools`). This is a suggestion, not execution: the agent never connects to a third-party server, never calls its tools, and never puts its numbers into the verified answer. The suggestions are appended to the answer text in a separate section labeled "not called, no SpendProof receipt" (and emitted as `tool_discovered` SSE events).
+
+A candidate is suggested only if it passes every filter:
+
+- **Payment:** dropped if its summary, pricing, tool names, descriptions, or input schemas mention `x402`, `price`, `pricing`, or `paid`.
+- **Relevance:** dropped if its `resolve_agent` score is below `SPENDPROOF_WELLKNOWN_MIN_SCORE` (default `0.30`) or missing.
+- **Hidden text:** dropped unless Wellknown reports `hiddenText.level == "none"` for its current tool list.
+- **Liveness:** dropped unless `check_status` returns `live`. SpendProof's own listing is skipped too.
+
+If nothing passes, the answer says "No free, live tool for this was found in the Wellknown index." If Wellknown is down or slow (`SPENDPROOF_WELLKNOWN_TIMEOUT`, default 5 s), the answer is returned without a suggestion section. `WELLKNOWN_API_KEY` is optional and is only ever sent to `https://wellknown.network`. Set `SPENDPROOF_WELLKNOWN_ENABLED=0` to turn discovery off. Code: [agent/wellknown.py](agent/wellknown.py).
+
 ## MCP tools and spending metrics
 
 ### MCP tools (8)
@@ -223,7 +236,7 @@ Metrics are explicit on every spending value and are never silently swapped acro
 |---|---|---|
 | **BoxLite** | Hosts both `spendproof-server` (port 8000) and `spendproof-api` (port 8080) in one cloud box with public HTTPS tunnels and persistent SQLite disk storage (`/app/data/receipts.db`). | [deploy/boxlite.sh](deploy/boxlite.sh), [deploy/start.sh](deploy/start.sh) |
 | **Sandcovery** | Runs untrusted LLM-generated Python for the `compute` tool inside ephemeral remote boxes (`sandcovery/2x4:cheapest`) with no host env vars, short timeouts, and automatic teardown. | [server/tools/sandcovery_client.py](server/tools/sandcovery_client.py), [server/tools/compute.py](server/tools/compute.py) |
-| **Wellknown** | Publishes SpendProof in the public MCP index with domain-based ownership verification served at `/.well-known/wellknown-verify.txt`. | [server/main.py](server/main.py), `WELLKNOWN_VERIFY_TOKEN` |
+| **Wellknown** | Publishes SpendProof in the public MCP index with domain-based ownership verification served at `/.well-known/wellknown-verify.txt`. The agent also queries the index to suggest free, live external MCP tools for capabilities SpendProof lacks (suggestion only, never executed). | [server/main.py](server/main.py), `WELLKNOWN_VERIFY_TOKEN`, [agent/wellknown.py](agent/wellknown.py), `WELLKNOWN_API_KEY` |
 | **Gemini** | Drives structured planning (`json_mode`), manual tool calling (`automatic_function_calling` disabled), and verification self-correction via `google-genai`. Defaults to `gemini-3.8-flash` and automatically falls back across `gemini-3.7-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, and `gemini-3.5-flash-lite` on 429/404/5xx with per-minute (60 s) and per-day (600 s) cooldowns. Also supports Vertex AI (`GOOGLE_GENAI_USE_VERTEXAI=true`). | [agent/llm.py](agent/llm.py), [agent/core.py](agent/core.py) |
 | **Native.Builder** | Hosts the live [Native.Builder UI](https://6biegq1di8ull55kn3mfm97pq.nativelyai.app) against the FastAPI + SSE contract ([contracts/agent-api.md](contracts/agent-api.md)) with configurable CORS (`SPENDPROOF_CORS_ORIGINS`), alongside the repository's bundled static fallback UI in [web/](web/) served at `/`. | [agent/api.py](agent/api.py), [contracts/agent-api.md](contracts/agent-api.md), [web/index.html](web/index.html) |
 
@@ -261,6 +274,7 @@ Edit `.env` with the keys you want to use (never commit `.env`):
 | `GEMINI_MODEL` | Optional | Default `gemini-3.8-flash`. Fallbacks configured via `GEMINI_FALLBACK_MODELS`. |
 | `PORTAL_TRANSPARENCIA_API_KEY` | Brazil (`country="BR"`) | Free key from Portal da Transparencia (`chave-api-dados`). US and PTAX tools need no key. |
 | `SANDCOVERY_API_KEY` | `compute` tool | Required to execute Python in Sandcovery sandboxes (never runs locally). |
+| `WELLKNOWN_API_KEY` | Optional | Used only for agent-side Wellknown discovery; sent only to `wellknown.network`. |
 | `WELLKNOWN_VERIFY_TOKEN` | Optional | Public token served at `/.well-known/wellknown-verify.txt` for Wellknown ownership proof. |
 | `SPENDPROOF_MCP_URL` | Agent | Default `http://localhost:8000/mcp`. |
 | `SPENDPROOF_PUBLIC_BASE_URL` | MCP server + Agent | Base URL for `/r/{receipt_id}` links; default `http://localhost:8000`. |

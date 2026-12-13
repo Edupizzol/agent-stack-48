@@ -233,8 +233,11 @@ class AnswerCache:
     ) -> None:
         key = normalize_question(question)
         self._items.pop(key, None)
+        cached_plan: dict[str, Any] = {"steps": plan["steps"], "assumptions": plan["assumptions"]}
+        if plan.get("missing_capabilities"):
+            cached_plan["missing_capabilities"] = list(plan["missing_capabilities"])
         self._items[key] = CachedAnswer(
-            plan={"steps": plan["steps"], "assumptions": plan["assumptions"]},
+            plan=cached_plan,
             events=events,
             valid_tools=valid_tools,
             created=self._clock(),
@@ -315,6 +318,7 @@ class PlanPayload(BaseModel):
     question: str | None = None
     steps: list[PlanStepPayload] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
+    missing_capabilities: list[str] | None = None
 
 
 class ApproveRequest(BaseModel):
@@ -377,6 +381,8 @@ async def _replay_cached(plan: Plan, cached: CachedAnswer) -> AsyncIterator[str]
 
 def _validate_edited_plan(payload: PlanPayload, run: RunRecord) -> Plan:
     raw = payload.model_dump()
+    if payload.missing_capabilities is None:
+        raw["missing_capabilities"] = list(run.plan.missing_capabilities)
     for idx, step in enumerate(raw["steps"], start=1):
         try:
             json.dumps(step["args"], allow_nan=False)
@@ -638,7 +644,7 @@ def create_app(*, cors_origins: str | None = None, web_dir: Path | None = None) 
                                 event = AgentEvent("answer", {**event.data, "cached": False})
                             if event.type == "verification":
                                 all_verified = bool(event.data.get("all_verified"))
-                            if event.type in {"tool_call", "tool_result", "answer", "verification"}:
+                            if event.type in {"tool_call", "tool_result", "tool_discovered", "answer", "verification"}:
                                 recorded.append((event.type, event.data))
                             yield _format_sse(event)
                             if event.type == "done":

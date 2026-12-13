@@ -26,9 +26,10 @@ class Plan:
     question: str
     steps: list[PlanStep]
     assumptions: list[str]  # ex.: "Interpretei 'spent' como outlay (pago), FY2025"
+    missing_capabilities: list[str] = field(default_factory=list)  # opcional (B6): capacidades fora do SpendProof
 
 EventType = Literal[
-    "plan_approved", "tool_call", "tool_result",
+    "plan_approved", "tool_call", "tool_result", "tool_discovered",
     "answer", "verification", "error", "done",
 ]
 
@@ -47,8 +48,15 @@ async def execute_plan(plan: Plan, *, session, llm, max_steps: int = 8) -> Async
     plano só para completar a resposta, até max_steps. Antes de responder,
     sempre chama verify_answer; se houver item unverified, remove ou corrige
     o número e verifica de novo (no máximo 1 nova tentativa).
-    Emite, em ordem: plan_approved, (tool_call, tool_result)*, answer,
-    verification, done. Em erro: error e depois done.
+    Emite, em ordem: plan_approved, (tool_call, tool_result)*, tool_discovered*,
+    answer, verification, done. Em erro: error e depois done.
+    Quando ``plan.missing_capabilities`` não está vazio, consulta o Wellknown
+    (somente sugestão, sem executar tools externas), emite ``tool_discovered`` e
+    anexa a seção ``Suggested external tools (not called, no SpendProof receipt)``
+    ao texto final da resposta. Se nenhum candidato passar nos filtros (pagamento,
+    hiddenText, live, score >= SPENDPROOF_WELLKNOWN_MIN_SCORE), anexa a linha
+    ``No free, live tool for this was found in the Wellknown index.``; se o
+    Wellknown falhar, não anexa nada.
     """
 ```
 
@@ -95,6 +103,7 @@ async def execute_plan(plan: Plan, *, session, llm, max_steps: int = 8) -> Async
 | `plan_approved` | `{"run_id", "edited": bool}` (+ `"cached": true` quando reemitido do cache) |
 | `tool_call` | `{"step": int, "tool": str, "args": {...}}` |
 | `tool_result` | `{"step": int, "tool": str, "receipt_ids": [str], "summary": str}` |
+| `tool_discovered` | *(opcional, B6)* `{"handle": str, "status": str, "wellknown_url": str, "tools": [str]}` — servidor MCP externo sugerido via Wellknown (não executado; UIs que não tratam o evento podem ignorá-lo, pois a sugestão também aparece no texto de `answer`) |
 | `answer` | `{"text": str, "receipt_ids": [str], "receipt_base_url": str, "cached": bool}` (+ `cached_at` quando `cached`) |
 | `verification` | `{"all_verified": bool, "items": [VerifyItem]}` |
 | `error` | `{"message": str}` |
@@ -121,6 +130,6 @@ As tools e o recibo seguem **`contracts/tools.md`** e **`contracts/receipt.schem
 
 ## 4. Variáveis de ambiente usadas pelo agente
 
-`GEMINI_API_KEY`, `GEMINI_MODEL`, `SPENDPROOF_MCP_URL`, `SPENDPROOF_PUBLIC_BASE_URL`, `SPENDPROOF_CORS_ORIGINS`, `SANDCOVERY_API_KEY` (B3) e `WELLKNOWN_API_KEY` (B6).
+`GEMINI_API_KEY`, `GEMINI_MODEL`, `SPENDPROOF_MCP_URL`, `SPENDPROOF_PUBLIC_BASE_URL`, `SPENDPROOF_CORS_ORIGINS`, `SANDCOVERY_API_KEY` (B3), `WELLKNOWN_API_KEY` (B6, enviada apenas para `wellknown.network`), `SPENDPROOF_WELLKNOWN_TIMEOUT` (padrão `5` s), `SPENDPROOF_WELLKNOWN_MIN_SCORE` (padrão `0.30`) e `SPENDPROOF_WELLKNOWN_ENABLED` (padrão `1`).
 
 O MCP fake (`agent/dev/fake_server.py`) sobe em `http://localhost:8001/mcp` e serve recibos fixos que validam contra `contracts/receipt.schema.json`.

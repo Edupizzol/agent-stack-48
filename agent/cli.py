@@ -43,12 +43,19 @@ def render_plan(plan: Plan) -> str:
         lines.append(f"     por quê: {step.why}")
     if plan.assumptions:
         lines += ["", "Suposições:"] + [f"  - {a}" for a in plan.assumptions]
+    if plan.missing_capabilities:
+        lines += ["", "Capacidades fora do SpendProof (busca Wellknown):"] + [
+            f"  - {c}" for c in plan.missing_capabilities
+        ]
     return "\n".join(lines)
 
 
 def _editable(plan: Plan) -> dict[str, Any]:
     data = plan_to_dict(plan)
-    return {"steps": data["steps"], "assumptions": data["assumptions"]}
+    out: dict[str, Any] = {"steps": data["steps"], "assumptions": data["assumptions"]}
+    if data.get("missing_capabilities"):
+        out["missing_capabilities"] = data["missing_capabilities"]
+    return out
 
 
 def _read_edit(plan: Plan, *, input_fn: Callable[[str], str], out: Output) -> Plan:
@@ -67,7 +74,10 @@ def _read_edit(plan: Plan, *, input_fn: Callable[[str], str], out: Output) -> Pl
     else:
         out('Cole o JSON do plano em uma linha: {"steps": [{"tool", "args", "why"}], "assumptions": []}')
         raw = input_fn("json> ")
-    return plan_from_dict(json.loads(raw), run_id=plan.run_id, question=plan.question)
+    parsed = json.loads(raw)
+    if isinstance(parsed, dict) and "missing_capabilities" not in parsed and plan.missing_capabilities:
+        parsed["missing_capabilities"] = list(plan.missing_capabilities)
+    return plan_from_dict(parsed, run_id=plan.run_id, question=plan.question)
 
 
 def make_interactive_approver(

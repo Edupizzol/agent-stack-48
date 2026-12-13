@@ -6,6 +6,7 @@ Fluxo: ``plan_question`` (sem tools) -> humano aprova/edita/rejeita ->
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -24,6 +25,7 @@ from agent.tools_bridge import (
     parse_result,
     summarize_output,
 )
+from agent.wellknown import DiscoveredServer, Discoverer, default_discover, format_suggestions
 
 VERIFY_TOOL = prompts.VERIFY_TOOL
 
@@ -41,10 +43,11 @@ class Plan:
     question: str
     steps: list[PlanStep]
     assumptions: list[str]  # ex.: "Interpretei 'spent' como outlay (pago), FY2025"
+    missing_capabilities: list[str] = field(default_factory=list)
 
 
 EventType = Literal[
-    "plan_approved", "tool_call", "tool_result",
+    "plan_approved", "tool_call", "tool_result", "tool_discovered",
     "answer", "verification", "error", "done",
 ]
 
@@ -99,16 +102,32 @@ def plan_from_dict(data: dict[str, Any], *, run_id: str, question: str, valid_to
     assumptions = data.get("assumptions") or []
     if not isinstance(assumptions, list):
         raise PlanError("'assumptions' deve ser uma lista.")
-    return Plan(run_id=run_id, question=question, steps=steps, assumptions=[str(a) for a in assumptions])
+    raw_missing = data.get("missing_capabilities")
+    if raw_missing is None:
+        missing_capabilities: list[str] = []
+    elif isinstance(raw_missing, list):
+        missing_capabilities = list(dict.fromkeys(str(m).strip() for m in raw_missing if str(m).strip()))
+    else:
+        raise PlanError("'missing_capabilities' deve ser uma lista.")
+    return Plan(
+        run_id=run_id,
+        question=question,
+        steps=steps,
+        assumptions=[str(a) for a in assumptions],
+        missing_capabilities=missing_capabilities,
+    )
 
 
 def plan_to_dict(plan: Plan) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "run_id": plan.run_id,
         "question": plan.question,
         "steps": [{"tool": s.tool, "args": s.args, "why": s.why} for s in plan.steps],
         "assumptions": plan.assumptions,
     }
+    if plan.missing_capabilities:
+        out["missing_capabilities"] = list(plan.missing_capabilities)
+    return out
 
 
 async def plan_question(question: str, *, session: Any, llm: LLM) -> Plan:
@@ -241,7 +260,13 @@ def _cited_receipts(text: str) -> list[str]:
 
 
 async def execute_plan(
-    plan: Plan, *, session: Any, llm: LLM, max_steps: int = 8, edited: bool = False
+    plan: Plan,
+    *,
+    session: Any,
+    llm: LLM,
+    max_steps: int = 8,
+    edited: bool = False,
+    discover: Discoverer | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Executa um plano aprovado (possivelmente editado pelo humano).
 
@@ -249,8 +274,11 @@ async def execute_plan(
     plano só para completar a resposta, até ``max_steps`` (contando as do plano).
     Antes de responder, sempre chama ``verify_answer``; se houver item
     ``unverified``, pede uma correção ao modelo e verifica de novo (1 tentativa).
-    Emite, em ordem: plan_approved, (tool_call, tool_result)*, answer,
-    verification, done. Em erro: error e depois done.
+    Quando ``plan.missing_capabilities`` não está vazio, consulta o Wellknown
+    (somente sugestão, sem executar tools externas), emite ``tool_discovered`` e
+    anexa a seção de sugestões ao texto da resposta.
+    Emite, em ordem: plan_approved, (tool_call, tool_result)*, tool_discovered*,
+    answer, verification, done. Em erro: error e depois done.
 
     ``edited`` só alimenta o campo ``edited`` do evento ``plan_approved``
     (extensão compatível com o contrato; o backend sabe se o plano foi editado).
@@ -276,7 +304,16 @@ async def execute_plan(
                     yield item
         skipped = len(plan.steps) - min(len(plan.steps), max(max_steps, 0))
         state.messages.append(
-            Message("user", text=prompts.execution_prompt(plan.question, plan.assumptions, results, skipped))
+            Message(
+                "user",
+                text=prompts.execution_prompt(
+                    plan.question,
+                    plan.assumptions,
+                    results,
+                    skipped,
+                    plan.missing_capabilities,
+                ),
+            )
         )
 
         # 2. O modelo completa a resposta (e pode chamar mais tools).
@@ -298,10 +335,29 @@ async def execute_plan(
                 raise RuntimeError("O modelo não devolveu a resposta corrigida.")
             verification = await _verify(state, state.answer)
 
+        # 4. Descoberta opcional via Wellknown (somente sugestão; nunca executa tool externa).
+        # ``None`` = Wellknown indisponível (sem seção); ``[]`` = nada passou nos filtros.
+        discovered: list[DiscoveredServer] | None = None
+        if plan.missing_capabilities:
+            discover_fn = default_discover if discover is None else discover
+            try:
+                discovered = await discover_fn(plan.missing_capabilities)
+            except BaseException as exc:  # noqa: BLE001
+                if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+                    raise
+                discovered = None
+            for server in discovered or []:
+                yield AgentEvent("tool_discovered", server.to_event_data())
+
+        final_text = state.answer
+        suggestions = format_suggestions(discovered)
+        if suggestions:
+            final_text = f"{final_text}\n\n{suggestions}"
+
         yield AgentEvent(
             "answer",
             {
-                "text": state.answer,
+                "text": final_text,
                 "receipt_ids": _cited_receipts(state.answer),
                 "receipt_base_url": os.environ.get("SPENDPROOF_PUBLIC_BASE_URL", "http://localhost:8000"),
             },

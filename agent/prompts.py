@@ -68,13 +68,18 @@ PLAN_SYSTEM_PROMPT = (
     + "\nReturn ONLY a JSON object, with no markdown, with this shape:\n"
     '{"steps": [{"tool": "<tool name>", "args": {<arguments exactly as the tool expects>}, '
     '"why": "<one short sentence for the human>"}], '
-    '"assumptions": ["<each interpretation choice you made>"]}\n'
+    '"assumptions": ["<each interpretation choice you made>"], '
+    '"missing_capabilities": ["<optional external capability not covered by available tools>"]}\n'
     "Rules for the plan:\n"
     "- Use only tools from the list. Do not plan verify_answer: it always runs at the end.\n"
     "- Use the fewest steps that answer the question. An empty `steps` list is allowed if no tool can help.\n"
     "- If the question is ambiguous (e.g. \"spent\"), pick metric and year type explicitly and write "
     "it in `assumptions`, e.g. \"I read 'spent' as outlay, FY2025\". Write `why` and `assumptions` "
     "in the language of the question.\n"
+    "- Include `missing_capabilities` (short English search phrases, e.g. \"US inflation CPI data\") "
+    "ONLY when part of the question needs data or a capability that none of the available tools can "
+    "provide; otherwise omit it or use an empty list []. Still plan SpendProof steps for the "
+    "public-spending part of the question.\n"
 )
 
 
@@ -101,6 +106,7 @@ def execution_prompt(
     assumptions: list[str],
     results: list[dict[str, Any]],
     skipped_steps: int = 0,
+    missing_capabilities: list[str] | None = None,
 ) -> str:
     parts = [f"Question: {question}"]
     if assumptions:
@@ -113,6 +119,14 @@ def execution_prompt(
         parts.append("The approved plan has no steps; no tool has been called yet.")
     if skipped_steps:
         parts.append(f"{skipped_steps} plan step(s) were skipped because of the step limit.")
+    if missing_capabilities:
+        parts.append(
+            "Capabilities NOT available in SpendProof: "
+            + ", ".join(missing_capabilities)
+            + ". State clearly that SpendProof does not have data for those external capabilities; "
+            "answer only the public-spending part using SpendProof receipts and never invent or "
+            "estimate external numbers."
+        )
     parts.append(
         "Now answer the question following the hard rules: cite [rcpt_xxxxxxxx] right after every "
         "number, name the metric and the year type, and say so if no data was found."
