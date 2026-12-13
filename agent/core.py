@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from agent import prompts
+from agent.errors import friendly_message
 from agent.llm import LLM, FunctionResponse, Message
 from agent.tools_bridge import (
     RECEIPT_RE,
@@ -308,5 +309,6 @@ async def execute_plan(
         yield AgentEvent("verification", verification)
         yield AgentEvent("done", {"status": "ok"})
     except Exception as exc:
-        yield AgentEvent("error", {"message": str(exc) or type(exc).__name__})
+        # Desembrulha ExceptionGroup e troca cota/timeout por mensagem limpa.
+        yield AgentEvent("error", {"message": friendly_message(exc)})
         yield AgentEvent("done", {"status": "error"})

@@ -61,12 +61,19 @@ async def execute_plan(plan: Plan, *, session, llm, max_steps: int = 8) -> Async
 | Método e rota | Corpo | Resposta |
 |---|---|---|
 | `GET /health` | — | `{"status": "ok"}` |
-| `POST /ask` | `{"question": str}` | `200 {"run_id": str, "plan": Plan}` |
+| `GET /health/deep` | — | `200`/`503 {"status": "ok"\|"degraded", "mcp": {...}, "gemini": {...}, "checked_at", "cached": bool, "client": {"ip", "source"}}` |
+| `POST /ask` | `{"question": str}` | `200 {"run_id": str, "plan": Plan, "cached": bool}` |
 | `POST /approve/{run_id}` | `{"plan": Plan}` (opcional, com o plano editado) | `200 text/event-stream` |
 | `POST /reject/{run_id}` | — | `200 {"run_id": str, "status": "rejected"}` |
 | `GET /` | — | serve o fallback `web/index.html` |
 
 - Os runs ficam em memória (dict). Um run aprovado ou rejeitado não pode ser aprovado de novo (`409`). Um `run_id` desconhecido dá `404`.
+- **Proteções da demo pública (A12):**
+  - **Rate limit** por IP em `/ask` e `/approve` (cada rota com seu limite): `SPENDPROOF_RATE_LIMIT` pedidos (padrão 10) por `SPENDPROOF_RATE_WINDOW_SECONDS` (padrão 60). O excedente recebe `429 {"detail": "<mensagem>"}` com `Retry-After`. Atrás de proxy, `SPENDPROOF_TRUSTED_PROXY_HOPS=N` lê o IP real do `X-Forwarded-For` (o N-ésimo a contar da direita); com 0 (padrão) o cabeçalho é ignorado.
+  - **Cota do Gemini esgotada** (429/`RESOURCE_EXHAUSTED`, mesmo dentro de `ExceptionGroup`): `/ask` devolve `429 {"detail": "A demo atingiu o limite de uso do modelo; tente em alguns minutos."}`; no `/approve` o evento `error` leva a mesma mensagem.
+  - **Timeout:** planejamento até `SPENDPROOF_ASK_TIMEOUT` s (padrão 90; estourou → `504`), execução até `SPENDPROOF_RUN_TIMEOUT` s (padrão 240; estourou → evento `error` + `done`). Chamadas ao Gemini até `GEMINI_TIMEOUT_SECONDS` (60); às APIs públicas, timeout com uma nova tentativa e mensagem amigável na tool.
+  - **Cache de respostas:** pergunta normalizada (minúsculas, espaços colapsados) já respondida com `all_verified=true` nas últimas `SPENDPROOF_ANSWER_CACHE_TTL` s (padrão 6 h) volta do cache: `/ask` não chama o Gemini nem o MCP (`"cached": true`), e o `/approve` sem edição reemite os mesmos eventos, com os mesmos recibos e `answer.cached = true` (+ `cached_at`). Com plano editado, executa normalmente. Desligue com `SPENDPROOF_ANSWER_CACHE=0`.
+  - **`/health/deep`** chama o MCP (`list_tools`) e o Gemini (1 pedido mínimo) e guarda o resultado por `SPENDPROOF_HEALTH_CACHE_TTL` s (padrão 300), para não gastar cota a cada chamada.
 - **CORS** liberado para as origens em `SPENDPROOF_CORS_ORIGINS` (lista separada por vírgula; o padrão é `*`), por causa do Native.Builder (D3).
 - **SSE:** cada `AgentEvent` vira
 
@@ -82,10 +89,10 @@ async def execute_plan(plan: Plan, *, session, llm, max_steps: int = 8) -> Async
 
 | Evento | `data` |
 |---|---|
-| `plan_approved` | `{"run_id", "edited": bool}` |
+| `plan_approved` | `{"run_id", "edited": bool}` (+ `"cached": true` quando reemitido do cache) |
 | `tool_call` | `{"step": int, "tool": str, "args": {...}}` |
 | `tool_result` | `{"step": int, "tool": str, "receipt_ids": [str], "summary": str}` |
-| `answer` | `{"text": str, "receipt_ids": [str], "receipt_base_url": str}` |
+| `answer` | `{"text": str, "receipt_ids": [str], "receipt_base_url": str, "cached": bool}` (+ `cached_at` quando `cached`) |
 | `verification` | `{"all_verified": bool, "items": [VerifyItem]}` |
 | `error` | `{"message": str}` |
 | `done` | `{"status": "ok" \| "error"}` |
