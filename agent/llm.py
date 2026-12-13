@@ -8,11 +8,24 @@ por um fake roteirizado. O loop de tool calling é **manual** (D1): o
 
 from __future__ import annotations
 
+import logging
 import os
+import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
+log = logging.getLogger("spendproof.llm")
+
 DEFAULT_MODEL = "gemini-3.8-flash"
+# Modelos tentados, em ordem, quando o anterior estoura a cota (429) ou falha.
+# No Free Tier a cota é por modelo, então cada um tem o seu limite diário.
+DEFAULT_FALLBACK_MODELS = "gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite"
+# Tempo que um modelo que estourou a cota fica de fora antes de ser tentado de novo.
+DEFAULT_COOLDOWN_SECONDS = 600
+
+# Compartilhado entre instâncias: no backend cada requisição cria um GeminiLLM,
+# e não faz sentido redescobrir a cada pergunta que um modelo está sem cota.
+_COOLDOWN_UNTIL: dict[str, float] = {}
 
 
 @dataclass
@@ -75,6 +88,10 @@ class GeminiLLM:
         from google import genai
 
         self.model = model or os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL
+        fallbacks = os.environ.get("GEMINI_FALLBACK_MODELS", DEFAULT_FALLBACK_MODELS)
+        self.models = list(dict.fromkeys([self.model, *(m.strip() for m in fallbacks.split(",") if m.strip())]))
+        self.cooldown_seconds = int(os.environ.get("GEMINI_COOLDOWN_SECONDS", DEFAULT_COOLDOWN_SECONDS))
+        self.last_model: str | None = None
         # Vertex AI (GOOGLE_GENAI_USE_VERTEXAI=true): usa as credenciais do gcloud
         # (ADC) e o projeto em GOOGLE_CLOUD_PROJECT, sem o limite diário do Free Tier
         # do AI Studio. Sem isso, usa a API key do AI Studio.
@@ -91,10 +108,10 @@ class GeminiLLM:
         self._client = genai.Client(api_key=key)
 
     @staticmethod
-    def _to_content(message: Message) -> Any:
+    def _to_content(message: Message, *, use_raw: bool = True) -> Any:
         from google.genai import types
 
-        if message.raw is not None:
+        if use_raw and message.raw is not None:
             return message.raw
         parts: list[Any] = []
         # Respostas de tool vêm antes do texto: o Gemini quer elas logo após as chamadas.
@@ -132,7 +149,7 @@ class GeminiLLM:
         if json_mode:
             config.response_mime_type = "application/json"
 
-        response = await self._generate_with_retry([self._to_content(m) for m in messages], config)
+        response = await self._generate_with_fallback(messages, config)
 
         content = response.candidates[0].content if response.candidates else None
         parts = (content.parts if content else None) or []
@@ -144,20 +161,58 @@ class GeminiLLM:
         ]
         return LLMResponse(text=text, function_calls=calls, raw=content)
 
-    async def _generate_with_retry(self, contents: list[Any], config: Any, *, attempts: int = 4) -> Any:
-        """Chama o Gemini com backoff exponencial em erros transitórios (429 e 5xx)."""
+    def _candidate_models(self) -> list[str]:
+        """Modelos fora do descanso, na ordem. Se todos estão de fora, tenta todos."""
+        now = time.monotonic()
+        available = [m for m in self.models if _COOLDOWN_UNTIL.get(m, 0) <= now]
+        return available or list(self.models)
+
+    async def _generate_with_fallback(self, messages: list[Message], config: Any) -> Any:
+        """Chama o Gemini trocando de modelo quando um estoura a cota.
+
+        - 429 (cota): o modelo fica em descanso por ``cooldown_seconds`` e passa
+          na hora para o próximo, sem esperar (esperar não adianta com cota diária).
+        - 404 (modelo indisponível): mesmo tratamento.
+        - 5xx: uma nova tentativa rápida no mesmo modelo, depois o próximo.
+        - 400 num modelo diferente do que gerou o histórico: reenvia o histórico em
+          formato neutro (sem as thought signatures, que são do outro modelo).
+        """
         import asyncio
 
         from google.genai import errors
 
-        for attempt in range(attempts):
-            try:
-                return await self._client.aio.models.generate_content(
-                    model=self.model, contents=contents, config=config,
-                )
-            except errors.APIError as exc:
-                transient = exc.code == 429 or (exc.code or 0) >= 500
-                if not transient or attempt == attempts - 1:
+        raw_contents = [self._to_content(m) for m in messages]
+        neutral_contents: list[Any] | None = None
+        last_exc: Exception | None = None
+
+        for index, model in enumerate(self._candidate_models()):
+            contents = raw_contents
+            for attempt in range(3):
+                try:
+                    response = await self._client.aio.models.generate_content(
+                        model=model, contents=contents, config=config,
+                    )
+                    if model != self.models[0]:
+                        log.warning("Gemini: respondeu com o fallback %s", model)
+                    self.last_model = model
+                    return response
+                except errors.APIError as exc:
+                    last_exc = exc
+                    code = exc.code or 0
+                    if code in (429, 404):
+                        _COOLDOWN_UNTIL[model] = time.monotonic() + self.cooldown_seconds
+                        log.warning("Gemini: %s sem cota/indisponível (%s); tentando o próximo", model, code)
+                        break
+                    if code >= 500 and attempt == 0:
+                        await asyncio.sleep(1)
+                        continue
+                    if code == 400 and index > 0 and contents is raw_contents:
+                        if neutral_contents is None:
+                            neutral_contents = [self._to_content(m, use_raw=False) for m in messages]
+                        contents = neutral_contents
+                        continue
+                    if code >= 500:
+                        break
                     raise
-                await asyncio.sleep(2 ** attempt)
-        raise RuntimeError("inalcançável")
+        assert last_exc is not None
+        raise last_exc
