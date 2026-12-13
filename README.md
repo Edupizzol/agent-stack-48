@@ -142,7 +142,7 @@ When an answer requires derived math (sums, percent changes, ratios), the agent 
 
 ## MCP tools and spending metrics
 
-### MCP tools (7)
+### MCP tools (8)
 
 All tools follow [contracts/tools.md](contracts/tools.md): successes return `{"result": ..., "receipt_ids": [...]}` and errors return `{"error": {"code", "message"}}`.
 
@@ -155,6 +155,24 @@ All tools follow [contracts/tools.md](contracts/tools.md): successes return `{"r
 | `compute` | Run Python over receipt values in an isolated Sandcovery sandbox | `receipt_ids`, `code` | 1 derived receipt (`source: "sandcovery"`) |
 | `get_receipt` | Fetch a stored receipt JSON and its public `/r/{id}` URL | `receipt_id` | `[receipt_id]` |
 | `verify_answer` | Verify every monetary and percentage claim in text against receipts | `text`, `receipt_ids?` | `[]` |
+| `compare_claims` | Compare two claims about the same spending against official receipts and say which is closer | `claim_a`, `claim_b`, `receipt_ids`, `speaker_a?`, `speaker_b?`, `target_metric?`, `target_period?` | 1 derived receipt (`source: "spendproof"`) |
+
+### Comparing two claims with `compare_claims`
+
+`compare_claims` takes two statements about the same spending (for example, from two speakers in a debate) and the receipts to judge them against. It extracts the number, unit, metric and period of each claim with the same rules as `verify_answer`, picks the official reference value (narrowed by `target_metric` and `target_period` when given), and reports `closer_to_official` (`claim_a`, `claim_b`, `tie`, or `null`), each claim's `diff`, `abs_diff` and `error_pct`, and a `reason` when a claim does not match: `metric_mismatch`, `period_mismatch`, `value_mismatch`, or `no_comparable_value`. When a claim's number matches a different value in the receipts, `matched_other` names that value and the receipt that holds it. The result is backed by one derived receipt that records the reference value and each claim's difference and error percentage.
+
+Real example with NASA, FY2025 (USAspending `agency_summary`, whose receipt holds both totals: obligated US$ 28.77B and outlay US$ 26.82B):
+
+```json
+{
+  "claim_a": "NASA obligated $28.77B in FY2025",
+  "claim_b": "NASA obligated $26.82B in FY2025",
+  "receipt_ids": ["<obligated receipt>", "<outlay receipt>"],
+  "target_metric": "obligated"
+}
+```
+
+Claim A matches the official obligated total of US$ 28,773,421,746.59 (0.01% off). Claim B is 6.79% off, and `compare_claims` explains why: US$ 26.82B is NASA's FY2025 outlay (US$ 26,820,529,908.40), not its obligations, so the result is `closer_to_official: "claim_a"` with `reason: "metric_mismatch"` for claim B and `matched_other` pointing to the `NASA total outlays` value.
 
 ### Spending metrics by country
 
@@ -184,8 +202,9 @@ Metrics are explicit on every spending value and are never silently swapped acro
    |  MCP over Streamable HTTP (/mcp)
    v
   SpendProof MCP Server (server/main.py, FastMCP, port 8000)
-   |-- 7 tools: search_spending, agency_summary, top_recipients,
-   |            convert_currency, compute, get_receipt, verify_answer
+   |-- 8 tools: search_spending, agency_summary, top_recipients,
+   |            convert_currency, compute, get_receipt, verify_answer,
+   |            compare_claims
    |-- Public pages: /r/{id}, /health, /.well-known/wellknown-verify.txt
    |-- Receipt Store: SQLite (data/receipts.db) + optional raw-bytes HTTP cache
    |
