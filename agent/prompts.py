@@ -107,8 +107,17 @@ def execution_prompt(
     results: list[dict[str, Any]],
     skipped_steps: int = 0,
     missing_capabilities: list[str] | None = None,
+    edited: bool = False,
 ) -> str:
     parts = [f"Question: {question}"]
+    if edited:
+        # Humano no controle: o plano editado é a interpretação final da pergunta.
+        parts.append(
+            "A human reviewed and EDITED this plan before approving it. Their edits (for example the "
+            "spending metric or the year) are the final interpretation of the question and override "
+            "the wording of the question. Answer with the edited choices. Do not call tools again to "
+            "fetch the metric or period the human replaced, and do not present it as the main answer."
+        )
     if assumptions:
         parts.append("Assumptions of the approved plan:\n" + "\n".join(f"- {a}" for a in assumptions))
     if results:

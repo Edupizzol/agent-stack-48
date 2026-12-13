@@ -280,7 +280,8 @@ async def execute_plan(
     Emite, em ordem: plan_approved, (tool_call, tool_result)*, tool_discovered*,
     answer, verification, done. Em erro: error e depois done.
 
-    ``edited`` só alimenta o campo ``edited`` do evento ``plan_approved``
+    ``edited`` alimenta o campo ``edited`` do evento ``plan_approved`` e avisa o
+    modelo de que as escolhas do humano valem como interpretação final
     (extensão compatível com o contrato; o backend sabe se o plano foi editado).
     """
     try:
@@ -312,6 +313,7 @@ async def execute_plan(
                     results,
                     skipped,
                     plan.missing_capabilities,
+                    edited=edited,
                 ),
             )
         )

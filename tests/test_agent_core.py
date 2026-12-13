@@ -505,3 +505,12 @@ def test_plan_rejeita_verify_answer_como_passo():
 
     with pytest.raises(PlanError):
         plan_from_dict({"steps": [{"tool": VERIFY_TOOL, "args": {}}]}, run_id="run_x", question="q")
+
+
+def test_prompt_de_execucao_avisa_quando_o_plano_foi_editado():
+    from agent import prompts
+
+    editado = prompts.execution_prompt("How much did NASA obligate?", [], [], edited=True)
+    normal = prompts.execution_prompt("How much did NASA obligate?", [], [])
+    assert "EDITED" in editado and "override" in editado
+    assert "EDITED" not in normal
